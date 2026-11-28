@@ -1,7 +1,9 @@
 #include "training/jsonl_loader.h"
+#include "training/chunking.h"
 #include "tokenizer/chat_template.h"
 #include "core/json.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -198,11 +200,7 @@ bool JsonlLoader::convert_to_gbin(const std::string& jsonl_path,
             const ChatTemplate tmpl = chat_template_from_vocab(tk, sample.thinking);
             std::vector<i32> tokens = encode_chat(tk, tmpl, sample.messages, false, &loss_mask);
             if (tokens.empty()) continue;
-            if (static_cast<int>(tokens.size()) > max_seq_len) {
-                tokens.resize(static_cast<size_t>(max_seq_len));
-                loss_mask.resize(static_cast<size_t>(max_seq_len));
-            }
-            writer.add_document(tokens, &loss_mask);
+            add_document_chunked(writer, tokens, &loss_mask, max_seq_len);
         }
         writer.close();
         return writer.token_count() > 0;
@@ -229,12 +227,7 @@ bool JsonlLoader::convert_to_gbin(const std::string& jsonl_path,
                                               &loss_mask);
 
         if (tokens.empty()) continue;
-        if (static_cast<int>(tokens.size()) > max_seq_len) {
-            tokens.resize(static_cast<size_t>(max_seq_len));
-            loss_mask.resize(static_cast<size_t>(max_seq_len));
-        }
-
-        writer.add_document(tokens, &loss_mask);
+        add_document_chunked(writer, tokens, &loss_mask, max_seq_len);
         ++count;
     }
 

@@ -6,6 +6,7 @@
 #include <cublas_v2.h>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,23 @@ static std::string  g_last_error;
 static thread_local cublasHandle_t g_cublas = nullptr;
 static thread_local int          g_cublas_dev = -1;
 static bool         g_initialized = false;
+
+// Handles are thread-local, but shutdown() runs on one thread. Track every
+// handle ever created so no per-thread handle is leaked at process shutdown.
+static std::mutex g_blas_registry_mutex;
+static std::vector<std::pair<cublasHandle_t, int>> g_blas_registry;
+
+static void register_blas(cublasHandle_t h, int dev) {
+    std::lock_guard<std::mutex> lock(g_blas_registry_mutex);
+    g_blas_registry.emplace_back(h, dev);
+}
+
+static void unregister_blas(cublasHandle_t h) {
+    std::lock_guard<std::mutex> lock(g_blas_registry_mutex);
+    for (auto it = g_blas_registry.begin(); it != g_blas_registry.end(); ++it) {
+        if (it->first == h) { g_blas_registry.erase(it); return; }
+    }
+}
 
 const char* last_error() { return g_last_error.c_str(); }
 
@@ -146,6 +164,7 @@ void* cublas_handle() {
     int cur_dev = -1;
     if (g_cublas && cudaGetDevice(&cur_dev) == cudaSuccess &&
         cur_dev != g_cublas_dev) {
+        unregister_blas(g_cublas);
         check_blas(cublasDestroy(g_cublas), "cublasDestroy");
         g_cublas = nullptr;
     }
@@ -153,6 +172,7 @@ void* cublas_handle() {
         check_blas(cublasCreate(&g_cublas), "cublasCreate");
 
         if (cudaGetDevice(&g_cublas_dev) != cudaSuccess) g_cublas_dev = -1;
+        register_blas(g_cublas, g_cublas_dev);
 
         const char* tf = std::getenv("GAI_TF32");
         bool want_tf32 = true;
@@ -174,10 +194,17 @@ void* cublas_handle() {
 int cublas_device() { return g_cublas_dev; }
 
 void shutdown() {
-    if (g_cublas) {
-        cublasDestroy(g_cublas);
-        g_cublas = nullptr;
+    // Destroy every thread's handle, restoring each handle's device first.
+    {
+        std::lock_guard<std::mutex> lock(g_blas_registry_mutex);
+        for (const auto& entry : g_blas_registry) {
+            if (entry.second >= 0) cudaSetDevice(entry.second);
+            cublasDestroy(entry.first);
+        }
+        g_blas_registry.clear();
     }
+    g_cublas = nullptr;
+    g_cublas_dev = -1;
     cuda_ops::free_workspace();
     cuda_ops::free_sampling_workspace();
     cuda_ops::moe_free_workspace();

@@ -1,4 +1,5 @@
 #include "inference/generator.h"
+#include "inference/prompt_truncation.h"
 #include "core/ops.h"
 #include "core/quant.h"
 #include "core/device.h"
@@ -953,12 +954,16 @@ void Generator::prefill(const std::vector<i32>& tokens, int front_drop,
         GAI_CHECK(tokens.size() <= static_cast<size_t>((std::numeric_limits<int>::max)()),
                   "prefill: prompt exceeds the supported int range");
 
-        std::vector<i32> work = tokens;
-        int drop = 0;
-        if (static_cast<int>(work.size()) > max_context_) {
-            drop = static_cast<int>(work.size()) - max_context_;
-            work.erase(work.begin() + 1, work.begin() + 1 + drop);
-            log_warn(strfmt("prefill: prompt truncated by %d tokens", drop));
+        // Pin every visual-embedding token during truncation: a naive erase
+        // from index 1 can silently delete an image from a long prompt.
+        const bool has_override = (embed_override && override_pos && n_override > 0);
+        const prompt_trunc::Plan plan =
+            prompt_trunc::make(tokens, max_context_, override_pos,
+                               has_override ? n_override : 0);
+        std::vector<i32> work = plan.tokens;
+        const int drop = plan.drop;
+        if (drop > 0) {
+            log_warn(strfmt("prefill: prompt truncated by %d tokens (visual tokens preserved)", drop));
             processed = static_cast<int>(work.size());
         }
 
@@ -978,15 +983,17 @@ void Generator::prefill(const std::vector<i32>& tokens, int front_drop,
 
             std::vector<int> chunk_override_pos;
             std::vector<float> chunk_override_embeds;
-            if (embed_override && override_pos && n_override > 0) {
+            if (has_override) {
                 chunk_override_pos.reserve(static_cast<size_t>(n_override));
                 chunk_override_embeds.reserve(static_cast<size_t>(n_override) *
                                                static_cast<size_t>(emb_d));
                 for (int i = 0; i < n_override; ++i) {
-                    const int global_pos = override_pos[i];
-                    if (global_pos < global_begin ||
-                        static_cast<i64>(global_pos) >= global_end) continue;
-                    chunk_override_pos.push_back(global_pos - global_begin);
+                    // plan.override_pos holds indices into `work` after
+                    // truncation; chunk-local offsets are relative to the chunk.
+                    const int local = plan.override_pos[i];
+                    if (local < static_cast<int>(offset) ||
+                        static_cast<i64>(local) >= global_end - base64) continue;
+                    chunk_override_pos.push_back(local - static_cast<int>(offset));
                     const float* row = embed_override +
                         static_cast<size_t>(i) * static_cast<size_t>(emb_d);
                     chunk_override_embeds.insert(chunk_override_embeds.end(),
@@ -1025,6 +1032,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
     Timer t;
 
     std::string tail;
+    bool cancelled = false;
     const int limit = cfg.max_new_tokens;
     const int V = model_.config().vocab_size;
     Device dev = model_.device();
@@ -1092,10 +1100,19 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         }
         if (hit) break;
 
+        // Honour cancellation BEFORE committing the token to any Generator
+        // state. Previously the token was appended to `out`/`history_` and
+        // counted in stats, but decode_step()/absolute_pos_ were skipped, so a
+        // subsequent generate() on the same Generator ran with a KV cache one
+        // token behind its history (silent continuation corruption).
+        if (!piece.empty() && on_token && !on_token(piece, next)) {
+            cancelled = true;
+            break;
+        }
+
         out.push_back(next);
         push_history(next);
         ++stats_.new_tokens;
-        if (!piece.empty() && on_token && !on_token(piece, next)) break;
 
         GAI_CHECK(absolute_pos_ >= 0 && absolute_pos_ <= (i64)std::numeric_limits<int>::max(),
                   "generate: absolute_pos overflow (2B tokens); reset the Generator");
@@ -1105,7 +1122,9 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
     }
 
     std::string rest = stream.flush();
-    if (!rest.empty() && on_token) on_token(rest, -1);
+    // After an explicit cancel the consumer is done: do not push a final
+    // replacement-character fragment at it.
+    if (!rest.empty() && on_token && !cancelled) on_token(rest, -1);
 
     if (saw_fast && dev == Device::CUDA && static_cast<int>(logits_host_.size()) == V) {
         device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,

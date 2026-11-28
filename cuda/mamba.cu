@@ -21,9 +21,16 @@ static float* mamba_workspace(size_t floats) {
     if (bytes <= g_mamba_ws_bytes) return static_cast<float*>(g_mamba_ws);
     const size_t chunk = 64ull << 20;
     size_t want = ((bytes + chunk - 1) / chunk) * chunk;
-    if (g_mamba_ws) CU_MAMBA_CHECK(cudaFree(g_mamba_ws));
+    // Never leave a freed pointer paired with the old capacity: on a failed
+    // reallocation a retry must start from a clean, null state.
+    void* old = g_mamba_ws;
+    g_mamba_ws = nullptr;
+    g_mamba_ws_bytes = 0;
+    if (old) CU_MAMBA_CHECK(cudaFree(old));
     gai::cuda::check_free_vram(want, "Mamba workspace");
-    CU_MAMBA_CHECK(cudaMalloc(&g_mamba_ws, want));
+    void* fresh = nullptr;
+    CU_MAMBA_CHECK(cudaMalloc(&fresh, want));
+    g_mamba_ws = fresh;
     g_mamba_ws_bytes = want;
     return static_cast<float*>(g_mamba_ws);
 }

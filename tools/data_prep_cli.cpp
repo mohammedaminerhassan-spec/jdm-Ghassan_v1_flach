@@ -2,6 +2,7 @@
 #include "tools/model_loader.h"
 #include "training/dataloader.h"
 #include "training/jsonl_loader.h"
+#include "training/chunking.h"
 #include "format/parquet.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/chat_template.h"
@@ -343,11 +344,7 @@ static int data_prep_main(int argc, char** argv) {
                         skipped_invalid++;
                         return true;
                     }
-                    if (max_seq_len > 0 && static_cast<int>(tokens.size()) > max_seq_len) {
-                        tokens.resize(static_cast<size_t>(max_seq_len));
-                        loss_mask.resize(static_cast<size_t>(max_seq_len));
-                    }
-                    target_shard.add_document(tokens, &loss_mask);
+                    add_document_chunked(target_shard, tokens, &loss_mask, max_seq_len);
                 } else {
                     std::string doc_text;
                     if (!text_col.empty()) {
@@ -376,10 +373,7 @@ static int data_prep_main(int argc, char** argv) {
                         skipped_invalid++;
                         return true;
                     }
-                    if (max_seq_len > 0 && static_cast<int>(tokens.size()) > max_seq_len) {
-                        tokens.resize(static_cast<size_t>(max_seq_len));
-                    }
-                    target_shard.add_document(tokens, nullptr);
+                    add_document_chunked(target_shard, tokens, nullptr, max_seq_len);
                 }
 
                 total_docs_processed++;
@@ -461,12 +455,7 @@ static int data_prep_main(int argc, char** argv) {
                     skipped_invalid++;
                     continue;
                 }
-                if (max_seq_len > 0 && static_cast<int>(tokens.size()) > max_seq_len) {
-                    tokens.resize(static_cast<size_t>(max_seq_len));
-                    loss_mask.resize(static_cast<size_t>(max_seq_len));
-                }
-
-                target_shard.add_document(tokens, &loss_mask);
+                add_document_chunked(target_shard, tokens, &loss_mask, max_seq_len);
             } else {
                 std::string doc_text;
                 if (is_csv || is_tsv) {
@@ -503,11 +492,7 @@ static int data_prep_main(int argc, char** argv) {
                     skipped_invalid++;
                     continue;
                 }
-                if (max_seq_len > 0 && static_cast<int>(tokens.size()) > max_seq_len) {
-                    tokens.resize(static_cast<size_t>(max_seq_len));
-                }
-
-                target_shard.add_document(tokens, nullptr);
+                add_document_chunked(target_shard, tokens, nullptr, max_seq_len);
             }
 
             total_docs_processed++;

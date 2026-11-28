@@ -618,11 +618,24 @@ bool export_model_safetensors(const std::string& dir, Model& model,
 
     {
         std::vector<std::pair<fs::path, fs::path>> backups;
+        // Targets that had no previous file. On rollback these must be deleted:
+        // leaving them behind mixes fresh shards with restored old ones.
+        std::vector<fs::path> newly_published;
         auto rollback = [&]() {
+            for (const fs::path& t : newly_published) {
+                std::error_code r_ec;
+                fs::remove(t, r_ec);
+            }
             for (auto it = backups.rbegin(); it != backups.rend(); ++it) {
                 std::error_code r_ec;
-                if (fs::exists(it->second, r_ec)) fs::rename(it->second, it->first, r_ec);
-                else fs::remove(it->first, r_ec);
+                if (fs::exists(it->second, r_ec)) {
+                    // The new file currently occupies the target; on Windows
+                    // rename() refuses to overwrite an existing file.
+                    fs::remove(it->first, r_ec);
+                    fs::rename(it->second, it->first, r_ec);
+                } else {
+                    fs::remove(it->first, r_ec);
+                }
             }
         };
         bool ok = true;
@@ -639,6 +652,8 @@ bool export_model_safetensors(const std::string& dir, Model& model,
                 fs::rename(target, backup, p_ec);
                 if (p_ec) { ok = false; break; }
                 backups.emplace_back(target, backup);
+            } else {
+                newly_published.push_back(target);
             }
             fs::rename(e.path(), target, p_ec);
             if (p_ec) { ok = false; break; }

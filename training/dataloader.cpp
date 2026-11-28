@@ -5,8 +5,10 @@
 #include <fstream>
 #include <filesystem>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace fs = std::filesystem;
 
@@ -25,23 +27,114 @@ bool checked_add_u64(u64 a, u64 b, u64& out) {
     return true;
 }
 
+// ---- GBIN on-disk format -------------------------------------------------
+// All integer fields are fixed-width and stored little-endian, independent of
+// host ABI. Header layout:
+//   v1 (32 B): magic u32, version u32, dtype u32, flags u32,
+//              n_tokens u64, n_docs u64
+//   v2 (+16 B): vocab_size u32 @32, reserved u32 @36 (always zero),
+//              tok_fingerprint u64 @40
+// The v2 field offsets are identical to the historical native-struct layout
+// on little-endian hosts, so existing shards remain byte-compatible. Unlike
+// the old raw-struct write, the four reserved bytes are always zero instead of
+// leaking uninitialized padding, and reads never dereference an unaligned
+// pointer (the old `reinterpret_cast<u64*>(img + 40)` was formally UB).
 static constexpr size_t kShardHeaderV1 = 32;
-static constexpr size_t kShardHeaderV2 = sizeof(ShardHeader);
+static constexpr size_t kShardHeaderV2 = 48;
+
+constexpr bool kHostLittleEndian = (std::endian::native == std::endian::little);
+
+template <typename T>
+void store_le(unsigned char* dst, T v) {
+    using U = std::make_unsigned_t<T>;
+    const U uv = static_cast<U>(v);
+    for (size_t i = 0; i < sizeof(T); ++i)
+        dst[i] = static_cast<unsigned char>((uv >> (8 * i)) & 0xFFu);
+}
+
+template <typename T>
+T load_le(const unsigned char* src) {
+    using U = std::make_unsigned_t<T>;
+    U v = 0;
+    for (size_t i = 0; i < sizeof(T); ++i) v |= static_cast<U>(src[i]) << (8 * i);
+    return static_cast<T>(v);
+}
 
 static bool read_shard_header(std::istream& f, ShardHeader& h) {
-    if (!f.read(reinterpret_cast<char*>(&h), kShardHeaderV1)) return false;
+    unsigned char img[kShardHeaderV2]{};
+    if (!f.read(reinterpret_cast<char*>(img), static_cast<std::streamsize>(kShardHeaderV1)))
+        return false;
+    h.magic    = load_le<u32>(img + 0);
+    h.version  = load_le<u32>(img + 4);
+    h.dtype    = load_le<u32>(img + 8);
+    h.flags    = load_le<u32>(img + 12);
+    h.n_tokens = load_le<u64>(img + 16);
+    h.n_docs   = load_le<u64>(img + 24);
     if (h.version >= 2) {
-        char img[sizeof(ShardHeader)]{};
-        std::memcpy(img, &h, kShardHeaderV1);
-        if (!f.read(img + kShardHeaderV1,
+        if (!f.read(reinterpret_cast<char*>(img + kShardHeaderV1),
                     static_cast<std::streamsize>(kShardHeaderV2 - kShardHeaderV1))) return false;
-        h.vocab_size = *reinterpret_cast<u32*>(img + 32);
-        h.tok_fingerprint = *reinterpret_cast<u64*>(img + 40);
+        h.vocab_size = load_le<u32>(img + 32);
+        // img[36..39] is reserved; ignore whatever it contains.
+        h.tok_fingerprint = load_le<u64>(img + 40);
     } else {
-        h.vocab_size = 0; h.tok_fingerprint = 0;
+        h.vocab_size = 0;
+        h.tok_fingerprint = 0;
     }
     return true;
 }
+
+static size_t shard_header_size(u32 version);
+
+static void write_shard_header(std::ostream& f, const ShardHeader& h) {
+    unsigned char img[kShardHeaderV2]{};
+    store_le<u32>(img + 0,  h.magic);
+    store_le<u32>(img + 4,  h.version);
+    store_le<u32>(img + 8,  h.dtype);
+    store_le<u32>(img + 12, h.flags);
+    store_le<u64>(img + 16, h.n_tokens);
+    store_le<u64>(img + 24, h.n_docs);
+    if (h.version >= 2) {
+        store_le<u32>(img + 32, h.vocab_size);
+        store_le<u32>(img + 36, 0);  // reserved: must be zero
+        store_le<u64>(img + 40, h.tok_fingerprint);
+    }
+    f.write(reinterpret_cast<const char*>(img),
+            static_cast<std::streamsize>(shard_header_size(h.version)));
+}
+
+// Bulk array I/O with explicit little-endian byte order. On the supported
+// little-endian hosts this is a single zero-copy read/write; on a big-endian
+// host the elements are converted to/from an explicit byte buffer.
+template <typename T>
+bool write_array_le(std::ostream& f, const std::vector<T>& v) {
+    if (v.empty()) return true;
+    if constexpr (kHostLittleEndian) {
+        f.write(reinterpret_cast<const char*>(v.data()),
+                static_cast<std::streamsize>(v.size() * sizeof(T)));
+    } else {
+        std::vector<unsigned char> buf(v.size() * sizeof(T));
+        for (size_t i = 0; i < v.size(); ++i) store_le<T>(buf.data() + i * sizeof(T), v[i]);
+        f.write(reinterpret_cast<const char*>(buf.data()),
+                static_cast<std::streamsize>(buf.size()));
+    }
+    return static_cast<bool>(f);
+}
+
+template <typename T>
+bool read_array_le(std::istream& f, std::vector<T>& v) {
+    if (v.empty()) return true;
+    if constexpr (kHostLittleEndian) {
+        return static_cast<bool>(f.read(reinterpret_cast<char*>(v.data()),
+                                        static_cast<std::streamsize>(v.size() * sizeof(T))));
+    } else {
+        std::vector<unsigned char> buf(v.size() * sizeof(T));
+        if (!f.read(reinterpret_cast<char*>(buf.data()),
+                    static_cast<std::streamsize>(buf.size()))) return false;
+        for (size_t i = 0; i < v.size(); ++i) v[i] = load_le<T>(buf.data() + i * sizeof(T));
+        return true;
+    }
+}
+
 static size_t shard_header_size(u32 version) {
     return version >= 2 ? kShardHeaderV2 : kShardHeaderV1;
 }
@@ -152,30 +245,24 @@ void ShardWriter::close() {
         std::ofstream f(tmp, std::ios::binary);
         GAI_CHECK(f.good(), "cannot write shard: " + tmp);
 
-        ShardHeader h;
+        ShardHeader h{};
         h.dtype    = u16_mode_ ? 0u : 1u;
         h.flags    = with_mask_ ? GBIN_FLAG_MASK : 0u;
         h.n_tokens = tokens_.size();
         h.n_docs   = doc_offsets_.size();
         h.vocab_size = static_cast<u32>(vocab_size_);
         h.tok_fingerprint = tok_fingerprint_;
-        f.write(reinterpret_cast<const char*>(&h), shard_header_size(h.version));
+        write_shard_header(f, h);
 
         if (u16_mode_) {
             std::vector<u16> buf(tokens_.size());
             for (size_t i = 0; i < tokens_.size(); ++i) buf[i] = static_cast<u16>(tokens_[i]);
-            f.write(reinterpret_cast<const char*>(buf.data()),
-                    static_cast<std::streamsize>(buf.size() * sizeof(u16)));
+            if (!write_array_le(f, buf)) GAI_FAIL("shard write failed: " + tmp);
         } else {
-            f.write(reinterpret_cast<const char*>(tokens_.data()),
-                    static_cast<std::streamsize>(tokens_.size() * sizeof(u32)));
+            if (!write_array_le(f, tokens_)) GAI_FAIL("shard write failed: " + tmp);
         }
-        f.write(reinterpret_cast<const char*>(doc_offsets_.data()),
-                static_cast<std::streamsize>(doc_offsets_.size() * sizeof(u64)));
-        if (with_mask_) {
-            f.write(reinterpret_cast<const char*>(mask_.data()),
-                    static_cast<std::streamsize>(mask_.size()));
-        }
+        if (!write_array_le(f, doc_offsets_)) GAI_FAIL("shard write failed: " + tmp);
+        if (with_mask_ && !write_array_le(f, mask_)) GAI_FAIL("shard write failed: " + tmp);
         f.flush();
         GAI_CHECK(f.good(), "shard write failed: " + tmp);
         f.close();
@@ -228,22 +315,18 @@ bool Shard::load(const std::string& path) {
     tokens_.resize(static_cast<size_t>(h.n_tokens));
     if (h.dtype == 0) {
         std::vector<u16> buf(static_cast<size_t>(h.n_tokens));
-        if (h.n_tokens && !f.read(reinterpret_cast<char*>(buf.data()),
-                                  static_cast<std::streamsize>(buf.size() * sizeof(u16)))) return false;
+        if (!read_array_le(f, buf)) return false;
         for (size_t i = 0; i < buf.size(); ++i) tokens_[i] = buf[i];
     } else {
-        if (h.n_tokens && !f.read(reinterpret_cast<char*>(tokens_.data()),
-                                  static_cast<std::streamsize>(tokens_.size() * sizeof(u32)))) return false;
+        if (!read_array_le(f, tokens_)) return false;
     }
 
     doc_offsets_.resize(static_cast<size_t>(h.n_docs));
-    if (h.n_docs && !f.read(reinterpret_cast<char*>(doc_offsets_.data()),
-                            static_cast<std::streamsize>(doc_offsets_.size() * sizeof(u64)))) return false;
+    if (!read_array_le(f, doc_offsets_)) return false;
 
     if (h.flags & GBIN_FLAG_MASK) {
         mask_.resize(static_cast<size_t>(h.n_tokens));
-        if (h.n_tokens && !f.read(reinterpret_cast<char*>(mask_.data()),
-                                  static_cast<std::streamsize>(mask_.size()))) return false;
+        if (!read_array_le(f, mask_)) return false;
         for (size_t i = 0; i < mask_.size(); ++i) {
             if (mask_[i] > 1) return false;
         }
@@ -275,8 +358,7 @@ bool Shard::load_header(const std::string& path) {
                                         static_cast<std::streamoff>(tok_bytes)), std::ios::beg);
     if (!f.good()) return false;
     std::vector<u64> offs(static_cast<size_t>(h.n_docs));
-    if (h.n_docs && !f.read(reinterpret_cast<char*>(offs.data()),
-                            static_cast<std::streamsize>(offs.size() * sizeof(u64)))) return false;
+    if (!read_array_le(f, offs)) return false;
     if (!valid_doc_offsets(offs, h.n_tokens)) return false;
 
     header_ = h;
@@ -336,17 +418,14 @@ bool Shard::read_window(u64 start, u64 len, std::vector<u32>& tok_out, std::vect
     f.seekg(static_cast<std::streamoff>(tok_off), std::ios::beg);
     if (!f.good()) return false;
     if (header_.dtype == 0) {
-
+        // u16 on disk, u32 in memory: stage one window and widen it.
         thread_local std::vector<u16> t_u16_stage;
-        if (t_u16_stage.size() < static_cast<size_t>(len))
-            t_u16_stage.resize(static_cast<size_t>(len));
-        u16* buf = t_u16_stage.data();
-        if (!f.read(reinterpret_cast<char*>(buf),
-                    static_cast<std::streamsize>(static_cast<size_t>(len) * sizeof(u16)))) return false;
-        for (size_t i = 0; i < static_cast<size_t>(len); ++i) tok_out[i] = buf[i];
+        t_u16_stage.resize(static_cast<size_t>(len));
+        if (!read_array_le(f, t_u16_stage)) return false;
+        for (size_t i = 0; i < static_cast<size_t>(len); ++i)
+            tok_out[i] = static_cast<u32>(t_u16_stage[i]);
     } else {
-        if (!f.read(reinterpret_cast<char*>(tok_out.data()),
-                    static_cast<std::streamsize>(tok_out.size() * sizeof(u32)))) return false;
+        if (!read_array_le(f, tok_out)) return false;
     }
     if (want_mask) {
         size_t tok_bytes = static_cast<size_t>(header_.n_tokens) * tok_sz;
@@ -355,8 +434,7 @@ bool Shard::read_window(u64 start, u64 len, std::vector<u32>& tok_out, std::vect
         f.clear();
         f.seekg(static_cast<std::streamoff>(mask_off), std::ios::beg);
         if (!f.good()) return false;
-        if (!f.read(reinterpret_cast<char*>(mask_out.data()),
-                    static_cast<std::streamsize>(mask_out.size()))) return false;
+        if (!read_array_le(f, mask_out)) return false;
         for (size_t i = 0; i < mask_out.size(); ++i) {
             if (mask_out[i] > 1) return false;
         }
@@ -398,6 +476,8 @@ std::vector<std::string> list_shards(const std::string& dir, const std::string& 
 bool DataLoader::open(const std::vector<std::string>& paths, BatchSpec spec, u64 seed) {
     if (spec.batch_size <= 0 || spec.seq_len <= 0) return false;
     spec_ = spec;
+    if (tok_fingerprint_ == 0)
+        log_warn("[data] no tokenizer fingerprint pinned: GBIN tokenizer identity is NOT verified");
     rng_.seed_with(seed);
     shards_.clear();
     groups_.clear();
@@ -420,10 +500,17 @@ bool DataLoader::open(const std::vector<std::string>& paths, BatchSpec spec, u64
             GAI_FAIL("dataloader: shard " + p + " was built with vocab_size " +
                      std::to_string(s.header().vocab_size) + " but the model uses " +
                      std::to_string(vocab_size_) + "; rebuild the dataset");
-        if (tok_fingerprint_ != 0 && s.header().tok_fingerprint != 0 &&
-            s.header().tok_fingerprint != tok_fingerprint_)
-            GAI_FAIL("dataloader: shard " + p + " was built with a different tokenizer " +
-                     "(fingerprint mismatch); rebuild the dataset");
+        if (tok_fingerprint_ != 0) {
+            if (s.header().tok_fingerprint == 0)
+                GAI_FAIL("dataloader: shard " + p + " has no tokenizer fingerprint, but this run "
+                         "pins " + fingerprint_hex(tok_fingerprint_) +
+                         "; rebuild the dataset with the current tokenizer");
+            if (s.header().tok_fingerprint != tok_fingerprint_)
+                GAI_FAIL("dataloader: shard " + p + " was built with a different tokenizer " +
+                         "(fingerprint " + fingerprint_hex(s.header().tok_fingerprint) +
+                         " != " + fingerprint_hex(tok_fingerprint_) +
+                         "); rebuild the dataset");
+        }
         const u64 min_tokens = spec.pack_sequences ? 2u : static_cast<u64>(spec.seq_len) + 1u;
         if (s.n_tokens() < min_tokens) {
             log_warn("dataloader: shard too small, skipped: " + p);
@@ -446,6 +533,8 @@ bool DataLoader::open_mix(const std::string& dir, const std::map<std::string, do
                            BatchSpec spec, u64 seed) {
     if (spec.batch_size <= 0 || spec.seq_len <= 0) return false;
     spec_ = spec;
+    if (tok_fingerprint_ == 0)
+        log_warn("[data] no tokenizer fingerprint pinned: GBIN tokenizer identity is NOT verified");
     rng_.seed_with(seed);
     shards_.clear();
     groups_.clear();

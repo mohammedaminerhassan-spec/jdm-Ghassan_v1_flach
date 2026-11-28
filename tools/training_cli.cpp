@@ -221,26 +221,31 @@ if (args.has("resume-mode")) {
                 fs::path cand = fs::path(cfg_path).parent_path() / tok_path;
                 if (fs::exists(cand)) tok_path = cand.string();
             }
-            u64 fp = 0;
+            // A raw file hash is not the tokenizer identity: the same semantic
+            // tokenizer can be serialized differently, and a mere file hash does
+            // not match the semantic fingerprint written into GBIN shards.
+            // Keep it for diagnostics only; the canonical fingerprint is set
+            // from the loaded Tokenizer object below.
+            u64 file_fp = 0;
             if (!tok_path.empty()) {
                 std::error_code fp_ec;
                 if (fs::is_directory(tok_path, fp_ec)) {
                     const fs::path tj = fs::path(tok_path) / "tokenizer.json";
-                    fp = fingerprint_file(tj.string());
+                    file_fp = fingerprint_file(tj.string());
                 } else {
-                    fp = fingerprint_file(tok_path);
+                    file_fp = fingerprint_file(tok_path);
                 }
             }
-            if (tcfg.tok_fingerprint == 0) {
-                tcfg.tok_fingerprint = fp;
-                if (fp != 0)
-                    log_info(strfmt("[tok ] fingerprint %s (%s) pinned for resume verification",
-                                    fingerprint_hex(fp).c_str(), tok_path.c_str()));
-                else if (tcfg.resume_mode == "exact")
+            if (file_fp == 0) {
+                if (tcfg.resume_mode == "exact")
                     GAI_FAIL("exact resume requires a readable tokenizer to compute its fingerprint");
                 else if (!tok_path.empty())
-                    log_warn(strfmt("[tok ] cannot read %s: resume will not verify tokenizer identity",
+                    log_warn(strfmt("[tok ] cannot read %s: tokenizer identity will not be verified",
                                     tok_path.c_str()));
+            } else {
+                log_info(strfmt("[tok ] tokenizer source %s (file hash %s); "
+                                "canonical semantic fingerprint pinned after load",
+                                tok_path.c_str(), fingerprint_hex(file_fp).c_str()));
             }
         }
         if (args.has("batch-size"))      tcfg.batch_size = strict_args ? args.num_int_strict("batch-size") : args.num_int("batch-size");
@@ -349,6 +354,16 @@ print_device_report();
              if (convert_tok && !args.flag("dry-run")) {
                  const int n = JsonlLoader::process_directory(tcfg.data_dir, *convert_tok, tcfg.seq_len);
                  if (n > 0) log_info(strfmt("[data] auto-converted %d JSONL dataset(s) -> .gbin shards", n));
+             }
+             if (convert_tok) {
+                 const u64 fp = convert_tok->fingerprint();
+                 // Respect an explicitly pinned checkpoint fingerprint, but the
+                 // dataset identity must always be the canonical semantic one.
+                 if (tcfg.tok_fingerprint == 0) tcfg.tok_fingerprint = fp;
+                 tcfg.data_tok_fingerprint = fp;
+                 log_info(strfmt("[tok ] canonical fingerprint %s (dataset; checkpoint=%s)",
+                                 fingerprint_hex(fp).c_str(),
+                                 fingerprint_hex(tcfg.tok_fingerprint).c_str()));
              }
          }
          if (!tok_path.empty() && !have_hf_tok) {

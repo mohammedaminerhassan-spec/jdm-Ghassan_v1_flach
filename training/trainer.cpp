@@ -837,17 +837,24 @@ Trainer::Trainer(Model& model, TrainerConfig cfg)
         const u64 params = static_cast<u64>(model_.num_parameters());
         const i64 trainable = model_.trainable_parameters();
         const bool lora_run = (trainable * 4 < static_cast<i64>(params));
-        const u64 save_params = lora_run ? static_cast<u64>(trainable) : params;
 
-        const size_t per_snapshot = static_cast<size_t>(save_params) * 4 + opt_state_bytes();
+        // Checkpoint::capture()->capture_common() copies EVERY parameter to
+        // host memory as F32 (dequantizing quantized weights), even for a LoRA
+        // run where only a tiny fraction is trainable. The old estimate used
+        // `trainable` here and could under-report a 7B snapshot by ~1000x,
+        // letting the guard pass on a machine that gets OOM-killed mid-save.
+        // Only optimizer moments are trainable-only (opt_state_bytes()).
+        const size_t per_snapshot = static_cast<size_t>(params) * 4 + opt_state_bytes();
 
         const size_t ram = physical_ram_bytes();
         const size_t ram_budget = ckpt_ram_budget();
         if (ram > 0) {
-            log_info(strfmt("[mem ] host RAM %s total, checkpoint queue budget %s (%.0f%%), one snapshot %s",
+            log_info(strfmt("[mem ] host RAM %s total, checkpoint queue budget %s (%.0f%%), "
+                            "one snapshot %s (%s params%s)",
                             human_bytes(ram).c_str(), human_bytes(ram_budget).c_str(),
                             100.0 * static_cast<double>(ram_budget) / static_cast<double>(ram),
-                            human_bytes(per_snapshot).c_str()));
+                            human_bytes(per_snapshot).c_str(), human_count(params).c_str(),
+                            lora_run ? ", LoRA run: full weights still captured" : ""));
 
             const size_t need = per_snapshot * 2 + (512ull << 20);
             if (ram < need) {

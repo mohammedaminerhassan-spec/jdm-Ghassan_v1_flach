@@ -1,5 +1,6 @@
 #include "training/shard_builder.h"
 #include "training/dataloader.h"
+#include "training/chunking.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -60,12 +61,7 @@ ShardBuilder::Stats ShardBuilder::build_file(const std::string& path,
             st.skipped_tokens += ids.size();
             continue;
         }
-        if (seq_len > 0 && static_cast<int>(ids.size()) > static_cast<int>(seq_len) * 4) {
-            const size_t keep = static_cast<size_t>(seq_len) * 4;
-            ids.resize(keep);
-        }
-        w.add_document(ids);
-        ++st.documents;
+        st.documents += add_document_chunked(w, ids, nullptr, seq_len > 0 ? seq_len * 4 : 0);
         st.tokens += ids.size();
     }
     w.close();
@@ -147,12 +143,9 @@ ShardBuilder::Stats ShardBuilder::build_directory(const std::string& dir,
                 total.skipped_tokens += ids.size();
                 continue;
             }
-            if (seq_len > 0 && static_cast<int>(ids.size()) > static_cast<int>(seq_len) * 4) {
-                ids.resize(static_cast<size_t>(seq_len) * 4);
-            }
             if (!writer) open_shard(shard_index);
-            writer->add_document(ids);
-            ++total.documents;
+            total.documents += add_document_chunked(*writer, ids, nullptr,
+                                                    seq_len > 0 ? seq_len * 4 : 0);
             total.tokens += ids.size();
             shard_tokens += ids.size();
             if (per_shard > 0 && shard_tokens >= per_shard) {

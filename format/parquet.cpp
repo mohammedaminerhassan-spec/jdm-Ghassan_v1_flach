@@ -909,7 +909,7 @@ bool ParquetReader::read_rows(const std::string& path,
                     }
 
                     size_t v_pos = 0;
-                    if (phdr.encoding == 7 || phdr.encoding == 1) {
+                    if (parquet_encoding::is_dictionary(phdr.encoding)) {
                         if (values_raw.empty() || dictionary.empty()) {
                             if (err) *err = "Missing dictionary or empty values for dictionary encoding in " + col.column_name;
                             return false;
@@ -947,7 +947,7 @@ bool ParquetReader::read_rows(const std::string& path,
                                 column_cells.push_back(dictionary[d_idx]);
                             }
                         }
-                    } else if (phdr.encoding == 0) {
+                    } else if (parquet_encoding::is_plain(phdr.encoding)) {
                         for (int i = 0; i < phdr.num_values; ++i) {
                             if (!def_levels.empty() && def_levels[static_cast<size_t>(i)] == 0) {
                                 ParquetCell null_cell;
@@ -963,13 +963,15 @@ bool ParquetReader::read_rows(const std::string& path,
                             }
                         }
                     } else {
-                        if (err) log_warn("parquet: skipping unsupported encoding " +
-                                          std::to_string(phdr.encoding));
-                        for (int i = 0; i < phdr.num_values; ++i) {
-                            ParquetCell nc;
-                            nc.is_null = true;
-                            column_cells.push_back(nc);
+                        // Never turn an undecodable page into valid-looking null rows:
+                        // the result would be a silent data loss in the generated GBIN.
+                        if (err) {
+                            *err = "Unsupported Parquet data-page encoding " +
+                                   std::to_string(phdr.encoding) + " (page type " +
+                                   std::to_string(phdr.type) + ") in column '" +
+                                   col.column_name + "'; refusing to produce null values";
                         }
+                        return false;
                     }
 
                     values_read += phdr.num_values;

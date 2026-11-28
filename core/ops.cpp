@@ -281,15 +281,15 @@ void convert_f16_to_f32(Device dev, const u16* src, float* dst, i64 n) {
 }
 
 static constexpr int kQuantSlots = 16;
+// Thread-local storage already makes this buffer race-free; a process-wide
+// mutex here only serialized independent CPU dequantization across threads.
 static thread_local std::vector<u16> g_qcpu[kQuantSlots];
-static std::mutex g_qcpu_mutex;
 
 const u16* quant_materialize(Device dev, const void* packed, int kind, i64 n, int slot) {
     GAI_CHECK(packed != nullptr && n > 0, "quant_materialize: bad arguments");
     if (slot < 0 || slot >= kQuantSlots) slot = 0;
 
     if (dev == Device::CPU) {
-        std::lock_guard<std::mutex> lock(g_qcpu_mutex);
         auto& buf = g_qcpu[static_cast<size_t>(slot)];
         buf.resize(static_cast<size_t>(n));
         const u8* p = reinterpret_cast<const u8*>(packed);
@@ -333,7 +333,10 @@ void quant_scratch_free() {
 #ifdef GAI_CUDA
     cuda_ops::free_quant_scratch();
 #endif
-    for (int i = 0; i < kQuantSlots; ++i) g_qcpu[static_cast<size_t>(i)].clear();
+    // clear() only resets size; it keeps the allocation alive. Free it so a
+    // model unload actually returns the dequantization scratch to the allocator.
+    for (int i = 0; i < kQuantSlots; ++i)
+        std::vector<u16>().swap(g_qcpu[static_cast<size_t>(i)]);
 }
 
 void set_fused_q4(bool on) { g_fused_q4.store(on, std::memory_order_relaxed); }

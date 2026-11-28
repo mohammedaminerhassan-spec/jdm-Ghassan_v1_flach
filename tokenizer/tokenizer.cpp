@@ -562,24 +562,72 @@ std::vector<i32> Tokenizer::encode(const std::string& text, bool add_bos, bool a
 }
 
 u64 Tokenizer::fingerprint() const {
-    u64 h = 1469598103934665603ull;
-    auto mix = [&](u64 v) {
-        for (int b = 0; b < 8; ++b) { h ^= (v >> (8 * b)) & 0xFF; h *= 1099511628211ull; }
+    // Canonical, deterministic identity of everything that affects encoding.
+    // Fields are serialized with explicit widths in a fixed order; nothing is
+    // packed into bit fields where the left-hand merge ID could be shifted out.
+    // The version tag deliberately changes the value relative to the old
+    // fingerprint so stale GBIN shards/checkpoints are rejected instead of
+    // being silently accepted as a match.
+    constexpr u64 kFnvOffset = 1469598103934665603ull;
+    constexpr u64 kFnvPrime  = 1099511628211ull;
+    u64 h = kFnvOffset;
+    auto mix_bytes = [&](const void* p, size_t n) {
+        const unsigned char* b = static_cast<const unsigned char*>(p);
+        for (size_t i = 0; i < n; ++i) { h ^= static_cast<u64>(b[i]); h *= kFnvPrime; }
     };
-    auto mix_str = [&](const std::string& s) {
-        for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
-        mix(0);
+    auto put_u64 = [&](u64 v) {
+        unsigned char b[8];
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<unsigned char>((v >> (8 * i)) & 0xFF);
+        mix_bytes(b, 8);
     };
-    for (const auto& s : vocab_) mix_str(s);
-    std::vector<u64> mk;
-    mk.reserve(merges_.size());
-    for (const auto& [key, val] : merges_)
-        mk.push_back(((key << 32) ^ ((static_cast<u64>(static_cast<u32>(val.first)) << 16))) |
-                     static_cast<u32>(val.second));
-    std::sort(mk.begin(), mk.end());
-    for (u64 v : mk) mix(v);
-    mix(static_cast<u64>(pretok_) + 1);
-    mix(vocab_.size());
+    auto put_u32 = [&](u32 v) { put_u64(static_cast<u64>(v)); };
+    auto put_i32 = [&](i32 v) { put_u32(static_cast<u32>(v)); };
+    auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<u64>(s.size()));
+        mix_bytes(s.data(), s.size());
+    };
+
+    put_str("gai-tokenizer-fingerprint-v2");
+    put_u64(static_cast<u64>(vocab_.size()));
+    for (const std::string& s : vocab_) put_str(s);
+
+    // Each merge carries rank, left ID, right ID and the resulting token ID.
+    // Sorting by rank (then IDs) makes the stream independent of hash order.
+    struct MergeRec { u32 rank, left, right, merged; };
+    std::vector<MergeRec> merges;
+    merges.reserve(merges_.size());
+    for (const auto& [key, val] : merges_) {
+        merges.push_back({static_cast<u32>(val.first),
+                          static_cast<u32>(static_cast<u32>(key >> 32)),
+                          static_cast<u32>(static_cast<u32>(key & 0xFFFFFFFFu)),
+                          static_cast<u32>(val.second)});
+    }
+    std::sort(merges.begin(), merges.end(), [](const MergeRec& a, const MergeRec& b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        if (a.left != b.left) return a.left < b.left;
+        if (a.right != b.right) return a.right < b.right;
+        return a.merged < b.merged;
+    });
+    put_u64(static_cast<u64>(merges.size()));
+    for (const MergeRec& m : merges) {
+        put_u32(m.rank); put_u32(m.left); put_u32(m.right); put_u32(m.merged);
+    }
+
+    put_i32(static_cast<i32>(pretok_));
+    put_i32(bos_id_); put_i32(eos_id_); put_i32(pad_id_); put_i32(unk_id_);
+    put_u32(add_bos_ ? 1u : 0u);
+    put_u32(add_eos_ ? 1u : 0u);
+    put_u32(digits_individual_ ? 1u : 0u);
+    put_u32(byte_map_valid_ ? 1u : 0u);
+
+    std::vector<u32> special(special_ids_.begin(), special_ids_.end());
+    std::sort(special.begin(), special.end());
+    put_u64(static_cast<u64>(special.size()));
+    for (u32 id : special) put_u32(id);
+    std::vector<u32> added(added_ids_.begin(), added_ids_.end());
+    std::sort(added.begin(), added.end());
+    put_u64(static_cast<u64>(added.size()));
+    for (u32 id : added) put_u32(id);
     return h;
 }
 const std::string& Tokenizer::token_text(i32 id) const {

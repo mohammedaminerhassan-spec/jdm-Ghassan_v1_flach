@@ -23,6 +23,19 @@ inline void mamba_linear(const float* x, const W* w, float* y, int M, int K, int
         linear_forward(x, w, y, M, K, N);
     }
 }
+
+// Reject malformed geometry before any division/modulo so a bad config fails
+// loudly instead of dividing by zero or indexing out of bounds.
+inline void validate_geometry(const char* where, int d, int d_inner, int conv_dim,
+                              int n_heads, int d_head, int d_state, int k) {
+    GAI_CHECK(d > 0 && d_inner > 0 && conv_dim >= d_inner && n_heads > 0 &&
+              d_head > 0 && d_state > 0 && k > 0,
+              strfmt("%s: malformed mamba geometry (d=%d d_inner=%d conv_dim=%d "
+                     "heads=%d d_head=%d d_state=%d k=%d)",
+                     where, d, d_inner, conv_dim, n_heads, d_head, d_state, k));
+    GAI_CHECK(static_cast<i64>(n_heads) * d_head == d_inner,
+              strfmt("%s: n_heads*d_head must equal d_inner", where));
+}
 }
 
 template <typename W>
@@ -42,6 +55,7 @@ static void mamba2_forward_impl(const float* x,
                     const int32_t* segment_ids = nullptr,
                     float* conv_state = nullptr) {
     if (B <= 0 || T <= 0) return;
+    validate_geometry("mamba forward", d, d_inner, conv_dim, n_heads, d_head, d_state, k);
     const int proj_size = d_inner + conv_dim + n_heads;
     const int N = B * T;
 
@@ -234,6 +248,7 @@ void mamba2_backward(const float* x,
                      int d_head, int d_state, int k, float eps,
                      const int32_t* segment_ids) {
     if (B <= 0 || T <= 0) return;
+    validate_geometry("mamba backward", d, d_inner, conv_dim, n_heads, d_head, d_state, k);
     const int proj_size = d_inner + conv_dim + n_heads;
     const int N = B * T;
 

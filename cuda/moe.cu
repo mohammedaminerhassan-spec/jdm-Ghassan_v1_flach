@@ -162,9 +162,14 @@ static void* moe_workspace(size_t bytes) {
     if (bytes <= g_moe_ws_bytes) return g_moe_ws;
     size_t want = moe_round(bytes);
     if (want <= g_moe_ws_bytes) return g_moe_ws;
-    if (g_moe_ws) CU_CHECK(cudaFree(g_moe_ws));
+    void* old = g_moe_ws;
+    g_moe_ws = nullptr;
+    g_moe_ws_bytes = 0;
+    if (old) CU_CHECK(cudaFree(old));
     gai::cuda::check_free_vram(want, "MoE workspace");
-    CU_CHECK(cudaMalloc(&g_moe_ws, want));
+    void* fresh = nullptr;
+    CU_CHECK(cudaMalloc(&fresh, want));
+    g_moe_ws = fresh;
     g_moe_ws_bytes = want;
     return g_moe_ws;
 }
@@ -189,11 +194,15 @@ void set_moe_jitter_seed(u64 s) { g_moe_jitter_seed = s; }
 
 static void grp_ensure(size_t nk, int ne) {
     if (nk > g_grp_grouped_cap) {
-
         size_t want = nk + nk / 8 + 1024;
-        if (g_grp_grouped) CU_CHECK(cudaFree(g_grp_grouped));
+        i32* old = g_grp_grouped;
+        g_grp_grouped = nullptr;
+        g_grp_grouped_cap = 0;
+        if (old) CU_CHECK(cudaFree(old));
         gai::cuda::check_free_vram(sizeof(i32) * want, "MoE grouped slots");
-        CU_CHECK(cudaMalloc(&g_grp_grouped, sizeof(i32) * (want > 0 ? want : 1)));
+        i32* fresh = nullptr;
+        CU_CHECK(cudaMalloc(&fresh, sizeof(i32) * (want > 0 ? want : 1)));
+        g_grp_grouped = fresh;
         g_grp_grouped_cap = want;
     }
     if (ne > g_grp_ne_cap) {
@@ -712,8 +721,13 @@ static void ensure_group_resources() {
 static void ensure_offsets_pinned(int ne) {
     ensure_group_resources();
     if (ne <= g_h_offsets_cap) return;
-    if (g_h_offsets_pinned) CU_CHECK(cudaFreeHost(g_h_offsets_pinned));
-    CU_CHECK(cudaMallocHost(&g_h_offsets_pinned, sizeof(int) * (size_t)(ne + 1)));
+    int* old = g_h_offsets_pinned;
+    g_h_offsets_pinned = nullptr;
+    g_h_offsets_cap = 0;
+    if (old) CU_CHECK(cudaFreeHost(old));
+    int* fresh = nullptr;
+    CU_CHECK(cudaMallocHost(&fresh, sizeof(int) * (size_t)(ne + 1)));
+    g_h_offsets_pinned = fresh;
     g_h_offsets_cap = ne;
 }
 

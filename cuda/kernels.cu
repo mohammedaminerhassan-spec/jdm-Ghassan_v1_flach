@@ -43,9 +43,17 @@ static void* workspace(size_t bytes) {
     if (bytes <= g_ws_bytes) return g_ws;
     size_t want = round_ws(bytes);
     if (want <= g_ws_bytes) return g_ws;
-    if (g_ws) CU_CHECK(cudaFree(g_ws));
+    // Invalidate the globals before releasing the old buffer. If the VRAM
+    // check or cudaMalloc below fails, a later call must not observe a stale
+    // pointer paired with the old (smaller) capacity.
+    void* old = g_ws;
+    g_ws = nullptr;
+    g_ws_bytes = 0;
+    if (old) CU_CHECK(cudaFree(old));
     gai::cuda::check_free_vram(want, "GEMM workspace");
-    CU_CHECK(cudaMalloc(&g_ws, want));
+    void* fresh = nullptr;
+    CU_CHECK(cudaMalloc(&fresh, want));
+    g_ws = fresh;
     g_ws_bytes = want;
     return g_ws;
 }

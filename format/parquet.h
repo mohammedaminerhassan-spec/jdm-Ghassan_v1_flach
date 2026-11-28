@@ -10,6 +10,20 @@
 
 namespace gai {
 
+// Parquet Encoding enum values (parquet-format). PLAIN_DICTIONARY (2) is the
+// legacy name, RLE_DICTIONARY (8) the current one; both use the same data-page
+// layout (one bit-width byte followed by a hybrid RLE/bit-packed index stream).
+// 7 is DELTA_BYTE_ARRAY and must NOT be treated as a dictionary page.
+namespace parquet_encoding {
+constexpr int PLAIN             = 0;
+constexpr int PLAIN_DICTIONARY  = 2;
+constexpr int RLE_DICTIONARY    = 8;
+inline bool is_dictionary(int e) {
+    return e == PLAIN_DICTIONARY || e == RLE_DICTIONARY;
+}
+inline bool is_plain(int e) { return e == PLAIN; }
+}
+
 enum class ParquetPhysicalType : int {
     BOOLEAN = 0,
     INT32 = 1,
