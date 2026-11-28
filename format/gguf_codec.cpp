@@ -648,7 +648,8 @@ void GGUFWriter::write() {
         GAI_CHECK(f.good(), "gguf_format: write failed before flush");
         f.flush();
         GAI_CHECK(f.good(), "gguf_format: final flush failed; refusing to publish");
-
+        f.close();
+        GAI_CHECK(!f.fail(), "gguf_format: close failed; refusing to publish");
     }
 
     {
@@ -656,9 +657,15 @@ void GGUFWriter::write() {
         fs::rename(tmp, path_, ec);
         if (ec) {
 #if defined(_WIN32)
-            fs::remove(path_, ec);
+            const std::string bak = path_ + ".bak";
+            fs::remove(bak, ec);
             ec.clear();
-            fs::rename(tmp, path_, ec);
+            fs::rename(path_, bak, ec);
+            if (!ec) {
+                fs::rename(tmp, path_, ec);
+                if (ec) { fs::rename(bak, path_, ec); }
+                else { fs::remove(bak, ec); }
+            }
 #endif
             GAI_CHECK(!ec, "gguf_format: cannot finalise file: " + ec.message());
         }

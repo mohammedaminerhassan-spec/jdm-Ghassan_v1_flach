@@ -92,11 +92,11 @@ ShardWriter::ShardWriter(const std::string& path, int vocab_size, bool with_loss
 
 ShardWriter::~ShardWriter() {
     if (!closed_) {
-        try { close(); } catch (const std::exception& e) {
-            log_error(std::string("[shard] ShardWriter destructor: final close failed: ") + e.what());
-        } catch (...) {
-            log_error("[shard] ShardWriter destructor: final close failed with unknown exception");
-        }
+        std::error_code ec;
+        fs::remove(path_ + ".tmp", ec);
+        fs::remove(path_ + ".bak", ec);
+        log_error("[shard] ShardWriter destroyed without close(); partial shard discarded: " + path_);
+        closed_ = true;
     }
 }
 
@@ -271,7 +271,8 @@ bool Shard::load_header(const std::string& path) {
     u64 tok_bytes = 0;
     if (!checked_mul_u64(h.n_tokens, h.dtype == 0 ? 2ull : 4ull, tok_bytes))
         return false;
-    f.seekg(static_cast<std::streamoff>(sizeof(h) + static_cast<std::streamoff>(tok_bytes)), std::ios::beg);
+    f.seekg(static_cast<std::streamoff>(shard_header_size(h.version) +
+                                        static_cast<std::streamoff>(tok_bytes)), std::ios::beg);
     if (!f.good()) return false;
     std::vector<u64> offs(static_cast<size_t>(h.n_docs));
     if (h.n_docs && !f.read(reinterpret_cast<char*>(offs.data()),

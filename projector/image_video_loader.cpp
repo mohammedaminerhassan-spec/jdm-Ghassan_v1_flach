@@ -396,7 +396,8 @@ ImageBuffer load_image_any(const std::string& path, int target_w, int target_h,
     const std::string scale = strfmt("scale=%d:%d", target_w, target_h);
     std::vector<uint8_t> ffmpeg_rgb;
     const bool ffmpeg_ok = run_capture({"ffmpeg", "-v", "error", "-i", path,
-                                        "-vf", scale, "-f", "rawvideo",
+                                        "-vf", scale, "-frames:v", "1",
+                                        "-f", "rawvideo",
                                         "-pix_fmt", "rgb24", "-"}, ffmpeg_rgb);
 
     const size_t raw_bytes = static_cast<size_t>(target_w) * target_h * 3;

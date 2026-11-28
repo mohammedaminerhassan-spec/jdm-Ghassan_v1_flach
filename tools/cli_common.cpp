@@ -53,6 +53,9 @@ Args::Args(int argc, char** argv) {
             pos_.push_back(a);
         }
     }
+    if (kv_.count("dryrun") && !kv_.count("dry-run")) {
+        kv_["dry-run"] = kv_["dryrun"];
+    }
 }
 
 std::vector<std::string> Args::unknown_keys(const std::vector<std::string>& allowed) const {

@@ -83,6 +83,10 @@ struct ShardManager {
             writer->close();
             writer.reset();
         }
+        GAI_CHECK(!prefix.empty() && prefix.find('/') == std::string::npos &&
+                  prefix.find('\\') == std::string::npos &&
+                  prefix.find("..") == std::string::npos,
+                  "shard prefix must be a plain filename without path separators or '..'");
         char buf[32];
         std::snprintf(buf, sizeof(buf), "_%04d.gbin", shard_idx++);
         std::string path = (fs::path(out_dir) / (prefix + buf)).string();
@@ -152,7 +156,7 @@ bool extract_csv_text(const std::string& line, char delim, int text_col_idx, std
 static int data_prep_main(int argc, char** argv) {
     enable_utf8_console();
     Args args(argc, argv);
-    args.reject_unknown({"input","tokenizer","output-dir","prefix","val-prefix","val-split","shard-tokens","max-seq-len","text-col","min-chars","mode","seed","sft","auto","content","conversations","document","instruction","messages","prompt","response","train","val","help","verbose"});
+    args.reject_unknown({"input","i","tokenizer","t","output-dir","o","prefix","val-prefix","val-split","shard-tokens","max-seq-len","text-col","min-chars","mode","m","seed","sft","auto","content","conversations","document","instruction","messages","prompt","response","train","val","help","h","verbose"});
     if (args.flag("help") || args.flag("h") || argc < 2) {
         show_usage();
         return 0;

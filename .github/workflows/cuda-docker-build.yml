@@ -44,3 +44,8 @@ jobs:
           docker build --pull --progress=plain \
             --build-arg CUDA_ARCHITECTURES=75 \
             --tag ghassan-ai:ci-${GITHUB_SHA} .
+
+      - name: Run registered CTest suite (CPU reference + CUDA parity)
+        run: |
+          docker run --rm ghassan-ai:ci-${GITHUB_SHA} \
+            bash -lc "ctest --test-dir /workspace/ghassan_ai/build --output-on-failure"

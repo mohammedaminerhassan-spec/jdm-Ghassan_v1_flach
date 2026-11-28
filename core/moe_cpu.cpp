@@ -123,9 +123,18 @@ inline void topk_pick(const float* p, int ne, int K, i32* idx, float* w) {
         }
     }
 
-    // Sort heap descending so idx[0] = highest probability expert
-    std::sort(heap_buf, heap_buf + heap_sz,
-              [](const Pair& a, const Pair& b) { return a.first > b.first; });
+    // Sort heap descending so idx[0] = highest probability expert.
+    // heap_sz <= K <= 8 (validated by callers); insertion sort avoids a
+    // large introsort threshold tripping -Werror=array-bounds on small arrays.
+    for (int i = 1; i < heap_sz; ++i) {
+        Pair item = heap_buf[i];
+        int j = i - 1;
+        while (j >= 0 && heap_buf[j].first < item.first) {
+            heap_buf[j + 1] = heap_buf[j];
+            --j;
+        }
+        heap_buf[j + 1] = item;
+    }
 
     for (int k = 0; k < heap_sz; ++k) {
         idx[k] = static_cast<i32>(heap_buf[k].second);

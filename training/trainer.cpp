@@ -111,6 +111,8 @@ TrainerConfig TrainerConfig::from_config(const Config& c, bool strict) {
 
     t.train_prefix   = c.get_str("data.train_prefix", t.train_prefix);
     t.val_prefix     = c.get_str("data.val_prefix", t.val_prefix);
+    if (t.train_prefix.empty())
+        GAI_FAIL("data.train_prefix must be a non-empty prefix (empty matches all shards, including validation)");
     t.batch_size     = static_cast<int>(c.get_int("training.batch_size", t.batch_size));
     t.seq_len        = static_cast<int>(c.get_int("training.seq_len", t.seq_len));
     t.grad_accum     = static_cast<int>(c.get_int("training.grad_accum", t.grad_accum));

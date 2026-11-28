@@ -99,30 +99,41 @@ Tensor SafeTensorsFile::read_f32(const std::string& name) const {
     const SafeTensorInfo* ti = find(name);
     if (!ti || !data_) return Tensor();
 
-    i64 numel = 1;
-    for (i64 d : ti->shape) numel *= d;
+    const uint64_t maxv = (std::numeric_limits<uint64_t>::max)();
+    uint64_t numel = 1;
+    bool bad_shape = false;
+    for (i64 d : ti->shape) {
+        if (d <= 0) { bad_shape = true; break; }
+        const uint64_t ud = static_cast<uint64_t>(d);
+        if (numel > maxv / ud) { bad_shape = true; break; }
+        numel *= ud;
+    }
+    if (bad_shape) return Tensor();
+
+    const uint64_t nbytes = ti->end - ti->begin;
+    const size_t elem_bytes = ti->dtype == "F32" ? 4u
+                            : (ti->dtype == "F16" || ti->dtype == "BF16") ? 2u : 0u;
+    if (elem_bytes == 0) {
+        log_error("[safetensors] " + name + " has the unsupported dtype " + ti->dtype);
+        return Tensor();
+    }
+    if (numel > maxv / elem_bytes || nbytes != numel * elem_bytes) return Tensor();
+    if (ti->begin > ti->end || ti->end > file_size_) return Tensor();
 
     Tensor out(ti->shape, DType::F32, Device::CPU);
     if (!out.defined()) return Tensor();
-
-    const uint64_t nbytes = ti->end - ti->begin;
     const uint8_t* src = data_ + ti->begin;
     float* dst = out.f32();
 
+    const size_t n = static_cast<size_t>(numel);
     if (ti->dtype == "F32") {
-        if (nbytes != static_cast<uint64_t>(numel) * 4) return Tensor();
-        std::memcpy(dst, src, static_cast<size_t>(nbytes));
+        std::memcpy(dst, src, n * 4);
     } else if (ti->dtype == "F16") {
-        if (nbytes != static_cast<uint64_t>(numel) * 2) return Tensor();
         const u16* h = reinterpret_cast<const u16*>(src);
-        for (i64 i = 0; i < numel; ++i) dst[i] = fp16_to_fp32(h[i]);
-    } else if (ti->dtype == "BF16") {
-        if (nbytes != static_cast<uint64_t>(numel) * 2) return Tensor();
-        const u16* b = reinterpret_cast<const u16*>(src);
-        for (i64 i = 0; i < numel; ++i) dst[i] = bf16_to_fp32(b[i]);
+        for (size_t i = 0; i < n; ++i) dst[i] = fp16_to_fp32(h[i]);
     } else {
-        log_error("[safetensors] " + name + " has the unsupported dtype " + ti->dtype);
-        return Tensor();
+        const u16* b = reinterpret_cast<const u16*>(src);
+        for (size_t i = 0; i < n; ++i) dst[i] = bf16_to_fp32(b[i]);
     }
     return out;
 }

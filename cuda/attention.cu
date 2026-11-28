@@ -7,6 +7,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <algorithm>
@@ -323,7 +324,7 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
 
     float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float running_max = -CUDART_INF_F;
+    float running_max = -INFINITY;
     float running_sum = 0.0f;
 
     if (valid_q) {
@@ -406,7 +407,8 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
                 const float next_max = fmaxf(running_max, score);
                 const float alpha = (running_sum > 0.0f)
                     ? __expf(running_max - next_max) : 0.0f;
-                const float beta = __expf(score - next_max);
+                const float beta = (next_max > -INFINITY)
+                    ? __expf(score - next_max) : 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int d = lane + i * WARP_A;
@@ -542,10 +544,19 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
                            int B, int T, int H, int KV, int hd, float scale, int window,
                            const i32* segment_ids) {
     if (B <= 0 || T <= 0) return;
-    GAI_CHECK(H > 0 && H <= 65535 && B <= 65535,
-              "cuda attention_ex: grid dimensions out of range");
+    GAI_CHECK(H > 0 && KV > 0 && hd > 0 && H <= 65535 && B <= 65535,
+              "cuda attention_ex: invalid geometry or grid dimensions out of range");
     GAI_CHECK(hd <= MAX_HD, "cuda attention_ex: head_dim too large");
     GAI_CHECK(H % KV == 0, "cuda attention_ex: H must be a multiple of KV");
+    GAI_CHECK(static_cast<size_t>(B) * H <= static_cast<size_t>(INT_MAX),
+              "cuda attention_ex: B*H exceeds INT_MAX");
+    {
+        const size_t bh = static_cast<size_t>(B) * H;
+        const size_t tt = static_cast<size_t>(T) * T;
+        GAI_CHECK(tt != 0 && bh <= (std::numeric_limits<size_t>::max)() / tt &&
+                  bh * tt <= (std::numeric_limits<size_t>::max)() / sizeof(float),
+                  "cuda attention_ex: score workspace overflow");
+    }
     const int group = H / KV;
     const int BH = B * H;
     float* S = probs;
@@ -607,10 +618,12 @@ void attention_backward_ex(const float* q, const float* k, const float* v,
 
     (void)window;
     if (B <= 0 || T <= 0) return;
-    GAI_CHECK(H > 0 && H <= 65535 && B <= 65535,
-              "cuda attention_bwd_ex: grid dimensions out of range");
+    GAI_CHECK(H > 0 && KV > 0 && hd > 0 && H <= 65535 && B <= 65535,
+              "cuda attention_bwd_ex: invalid geometry or grid dimensions out of range");
     GAI_CHECK(hd <= MAX_HD, "cuda attention_bwd_ex: head_dim too large");
     GAI_CHECK(H % KV == 0, "cuda attention_bwd_ex: H must be a multiple of KV");
+    GAI_CHECK(static_cast<size_t>(B) * H <= static_cast<size_t>(INT_MAX),
+              "cuda attention_bwd_ex: B*H exceeds INT_MAX");
     GAI_CHECK(probs != nullptr, "cuda attention_bwd_ex requires cached probs");
     const int group = H / KV;
     const int BH = B * H;

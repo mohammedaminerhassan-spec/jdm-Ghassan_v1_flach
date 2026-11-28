@@ -32,10 +32,6 @@ void check_vram_budget(const ModelConfig& cfg, Device dev, int ctx, bool fp16_ca
         const size_t maxv = (std::numeric_limits<size_t>::max)();
         return b > maxv - a ? maxv : a + b;
     };
-    auto sat_mul = [](size_t a, size_t b) -> size_t {
-        const size_t maxv = (std::numeric_limits<size_t>::max)();
-        return a != 0 && b > maxv / a ? maxv : a * b;
-    };
 
     const int kv_ctx = ctx > 0 ? ctx : std::min(cfg.max_seq_len, 4096);
     // Generator prefill uses 512-query chunks that attend to the accumulated KV prefix.

@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     std::set_terminate(gai_verbose_terminate);
     enable_utf8_console();
     Args args(argc, argv);
-    args.reject_unknown({"config","config-from","model","tokenizer","device","seed","batch-size","seq-len","grad-accum","max-steps","lr","warmup","optimizer","scheduler","save-every","eval-every","log-every","strict-config","strict-args","verbose","dry-run","max-vram-mb","output-budget-mb","gemm-fp16","weight-f16","weight-q4","ce-chunks","ckpt-segments","lora-rank","lora-alpha","resume","resume-mode","checkpoint-dir","train-prefix","export","export-format","export-profile","export-dtype","model-name","thinking","build-shards","shard-prefix","shard-tokens","allow-recipe-drift","threads","dryrun","data","data-dir","train-prefix","val-prefix","shard-prefix","checkpoint-dir","precision","freeze-embeddings","tie-embeddings","low-mem","no-eval","vision-data","mmproj","save-mmproj","vision-lr","max-frames","freeze-llm"});
+    args.reject_unknown({"config","config-from","model","tokenizer","device","seed","batch-size","seq-len","grad-accum","max-steps","lr","warmup","optimizer","scheduler","save-every","eval-every","log-every","strict-config","strict-args","verbose","dry-run","max-vram-mb","output-budget-mb","gemm-fp16","weight-f16","weight-q4","ce-chunks","ckpt-segments","lora-rank","lora-alpha","resume","resume-mode","checkpoint-dir","train-prefix","export","export-format","export-profile","export-dtype","model-name","thinking","build-shards","shard-prefix","shard-tokens","allow-recipe-drift","threads","dryrun","data","data-dir","train-prefix","val-prefix","shard-prefix","checkpoint-dir","precision","freeze-embeddings","tie-embeddings","low-mem","no-eval","vision-data","mmproj","save-mmproj","vision-lr","max-frames","freeze-llm","compat"});
     apply_common_flags(args);
     if (args.flag("help")) { usage(); return 0; }
 
@@ -236,6 +236,8 @@ if (args.has("resume-mode")) {
                 if (fp != 0)
                     log_info(strfmt("[tok ] fingerprint %s (%s) pinned for resume verification",
                                     fingerprint_hex(fp).c_str(), tok_path.c_str()));
+                else if (tcfg.resume_mode == "exact")
+                    GAI_FAIL("exact resume requires a readable tokenizer to compute its fingerprint");
                 else if (!tok_path.empty())
                     log_warn(strfmt("[tok ] cannot read %s: resume will not verify tokenizer identity",
                                     tok_path.c_str()));

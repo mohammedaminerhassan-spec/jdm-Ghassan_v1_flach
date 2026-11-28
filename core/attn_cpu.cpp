@@ -156,7 +156,7 @@ void attention_forward_kv_ex(const float* q, const void* k, const void* v,
                 const float score = static_cast<float>(dot) * scale;
                 const float m_next = std::max(m, score);
                 const float alpha = std::isfinite(m) ? std::exp(m - m_next) : 0.0f;
-                const float beta = std::exp(score - m_next);
+                const float beta = std::isfinite(m_next) ? std::exp(score - m_next) : 0.0f;
                 l = l * alpha + beta;
                 for (int c = 0; c < hd; ++c) {
                     const float vval = kv_fp16 ? fp16_to_fp32(v16[base + c])

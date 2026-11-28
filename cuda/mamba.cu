@@ -376,6 +376,17 @@ static void mamba2_forward_impl(const float* x,
                     int d_head, int d_state, int k, float eps, int qkind = -1,
                     const i32* segment_ids = nullptr, float* conv_state = nullptr) {
     if (B <= 0 || T <= 0) return;
+    GAI_CHECK(d_inner > 0 && conv_dim > d_inner && n_heads > 0 &&
+              d_state > 0 && d_head > 0 && k > 0,
+              "mamba2_forward: invalid SSM geometry");
+    GAI_CHECK(((conv_dim - d_inner) % 2) == 0,
+              "mamba2_forward: B/C state block must be even-sized");
+    {
+        const int d_state_tot = (conv_dim - d_inner) / 2;
+        const int groups = d_state_tot / d_state;
+        GAI_CHECK(groups > 0 && d_state_tot % d_state == 0 && n_heads % groups == 0,
+                  "mamba2_forward: n_heads must be divisible by group count");
+    }
     const int proj_size = d_inner + conv_dim + n_heads;
     const size_t n_tok = size_t(B) * T;
 
@@ -789,6 +800,17 @@ static void mamba2_backward_impl(const float* x,
                      int d_head, int d_state, int k, float eps,
                      const i32* segment_ids = nullptr) {
     if (B <= 0 || T <= 0) return;
+    GAI_CHECK(d_inner > 0 && conv_dim > d_inner && n_heads > 0 &&
+              d_state > 0 && d_head > 0 && k > 0,
+              "mamba2_backward: invalid SSM geometry");
+    GAI_CHECK(((conv_dim - d_inner) % 2) == 0,
+              "mamba2_backward: B/C state block must be even-sized");
+    {
+        const int d_state_tot = (conv_dim - d_inner) / 2;
+        const int groups = d_state_tot / d_state;
+        GAI_CHECK(groups > 0 && d_state_tot % d_state == 0 && n_heads % groups == 0,
+                  "mamba2_backward: n_heads must be divisible by group count");
+    }
     const int proj_size = d_inner + conv_dim + n_heads;
     const size_t n_tok = size_t(B) * T;
 

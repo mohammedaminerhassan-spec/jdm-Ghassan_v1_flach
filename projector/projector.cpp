@@ -661,6 +661,15 @@ std::unique_ptr<VisionTower> load_vision_from_gguf(const std::string& path, Devi
     cfg.channels    = static_cast<int>(r.get_int("vision.num_channels", cfg.channels));
     cfg.max_frames  = static_cast<int>(r.get_int("vision.max_frames",   cfg.max_frames));
 
+    if (cfg.image_size <= 0 || cfg.patch_size <= 0 ||
+        cfg.image_size % cfg.patch_size != 0 ||
+        cfg.dim <= 0 || cfg.heads <= 0 || cfg.dim % cfg.heads != 0 ||
+        cfg.layers < 0 || cfg.layers > 64 ||
+        cfg.channels <= 0 || cfg.mlp_ratio <= 0 || cfg.max_frames <= 0 ||
+        cfg.out_dim <= 0) {
+        return nullptr;
+    }
+
     std::map<std::string, Tensor> weights;
     const auto needed = VisionTower::weight_names(cfg);
     for (const auto& name : needed) {

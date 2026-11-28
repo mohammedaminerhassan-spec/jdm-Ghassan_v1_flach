@@ -403,6 +403,11 @@ endif()
 # ══════════════════════════════════════════════════════════════════════════════
 # Executables
 # ══════════════════════════════════════════════════════════════════════════════
+enable_testing()
+add_executable(gai_cpu_regression_test tools/cpu_regression_test.cpp)
+target_link_libraries(gai_cpu_regression_test PRIVATE gai_core)
+gai_apply_cxx_flags(gai_cpu_regression_test)
+add_test(NAME cpu_regression COMMAND gai_cpu_regression_test)
 add_executable(ghassan-ai      tools/inference_cli.cpp tools/model_loader.cpp tools/cli_common.cpp)
 add_executable(gai_train       tools/training_cli.cpp  tools/cli_common.cpp tools/model_loader.cpp)
 add_executable(gai_data        tools/data_prep_cli.cpp tools/cli_common.cpp tools/model_loader.cpp)
@@ -416,9 +421,11 @@ endforeach()
 # Build a small parity harness so tiled CUDA attention can be checked against
 # the CPU online-softmax reference on an actual CUDA device (e.g. Kaggle T4).
 if(GAI_HAVE_CUDA)
+    enable_testing()
     add_executable(gai_cuda_attention_test tools/cuda_attention_test.cpp)
     target_link_libraries(gai_cuda_attention_test PRIVATE gai_core)
     gai_apply_cxx_flags(gai_cuda_attention_test)
+    add_test(NAME cuda_attention_parity COMMAND gai_cuda_attention_test)
 endif()
 
 # ══════════════════════════════════════════════════════════════════════════════

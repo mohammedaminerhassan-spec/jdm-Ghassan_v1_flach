@@ -264,6 +264,9 @@ float* Generator::decode_step_logits(i32 token, int position,
 
     const int slot = cache_.allocate_slot();
 
+    if (c.position_embedding != 1 && pos_dev_.defined())
+        device_copy(pos_dev_.data_ptr(), dev, &position, Device::CPU, sizeof(i32));
+
     for (int l = 0; l < c.num_layers; ++l) {
         LayerParams& L = model_.layer(l);
 
@@ -350,8 +353,6 @@ float* Generator::decode_step_logits(i32 token, int position,
         GAI_CHECK(rope_freq != nullptr, "decode: RoPE frequency cache is missing");
 
         if (c.position_embedding != 1) {
-            if (l == 0)
-                device_copy(pos_dev_.data_ptr(), dev, &position, Device::CPU, sizeof(i32));
             ops::rope_forward_cached(dev, qp, kp, pos_dev_.i32p(), rope_freq, 1, H, KV, hd,
                                      c.rope_type);
         }
@@ -1336,6 +1337,12 @@ double Generator::score_tokens(const std::vector<i32>& tokens, const std::vector
     GAI_CHECK(!mask || mask->size() >= static_cast<size_t>(T), "score_tokens: mask shorter than scored tokens");
     GAI_CHECK(!segment_ids || segment_ids->size() >= static_cast<size_t>(T),
               "score_tokens: segment_ids shorter than scored tokens");
+    GAI_CHECK(model_.config().vocab_size > 0, "score_tokens: invalid vocabulary size");
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        GAI_CHECK(tokens[i] >= 0 && tokens[i] < model_.config().vocab_size,
+                  strfmt("score_tokens: token id out of range at %zu (%d, vocab=%d)",
+                         i, tokens[i], model_.config().vocab_size));
+    }
 
     Device dev = model_.device();
     double sum_all = 0.0;
@@ -1343,20 +1350,20 @@ double Generator::score_tokens(const std::vector<i32>& tokens, const std::vector
     const bool can_chunk = !has_attention_layers();
     static constexpr int SCORE_CHUNK = 512;
     const int chunk = can_chunk ? SCORE_CHUNK : T;
-    const int Tn_max = std::min(chunk + 1, T);
+    const int Tn_max = std::min(chunk, T);
     Activations act = model_.make_activations(1, Tn_max, false);
     for (int off = 0; off < T; off += chunk) {
         const int Tc = std::min(chunk, T - off);
-        const int Tend = std::min(T, off + Tc + 1);
         const int start = off;
-        const int Tn = Tend - start;
+        const int Tn = Tc;
         if (Tn < 2) break;
         act.T = Tn;
         act.pos_offset = start;
         std::vector<i32> ids(tokens.begin() + start, tokens.begin() + start + Tn);
         std::vector<i32> tgt(static_cast<size_t>(Tn), -100);
-        for (int i = 0; i + 1 < Tn; ++i) {
+        for (int i = 0; i < Tn; ++i) {
             const int pos = start + i;
+            if (pos + 1 >= T) break;
             bool supervised = !mask || (*mask)[static_cast<size_t>(pos) + 1];
             if (supervised) tgt[static_cast<size_t>(i)] = tokens[static_cast<size_t>(pos) + 1];
         }
