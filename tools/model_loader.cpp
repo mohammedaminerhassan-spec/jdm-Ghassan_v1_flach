@@ -22,9 +22,18 @@ namespace gai {
 
 namespace {
 
+// Set by --no-vram-check: skips the conservative pre-flight VRAM gate when
+// the user has verified the GPU has enough free memory for the fp16 weights.
+static bool g_skip_vram_check = false;
+void set_skip_vram_check(bool skip) { g_skip_vram_check = skip; }
+
 void check_vram_budget(const ModelConfig& cfg, Device dev, int ctx, bool fp16_cache_on,
                        bool fp16_weights = false, int quant_kind = -1) {
     if (dev != Device::CUDA) return;
+    if (g_skip_vram_check) {
+        log_warn("[mem ] VRAM pre-flight check disabled via --no-vram-check");
+        return;
+    }
     const DeviceInfo& di = device_info();
     if (!di.cuda_available || di.total_mem == 0) return;
 
@@ -222,6 +231,7 @@ bool copy_tokenizer_files(const std::string& src, const std::string& dst_dir) {
 
 LoadedModel load_model(const Args& args) {
     LoadedModel lm;
+    set_skip_vram_check(args.flag("no-vram-check", false));
     std::string path = args.str("model");
     GAI_CHECK(!path.empty(), "--model is required");
     GAI_CHECK(fs::exists(path), "model not found: " + path);
