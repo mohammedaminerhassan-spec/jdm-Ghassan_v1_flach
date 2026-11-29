@@ -408,6 +408,11 @@ add_executable(gai_cpu_regression_test tests/cpu_regression_test.cpp)
 target_link_libraries(gai_cpu_regression_test PRIVATE gai_core)
 gai_apply_cxx_flags(gai_cpu_regression_test)
 add_test(NAME cpu_regression COMMAND gai_cpu_regression_test)
+
+add_executable(gai_cpu_core_test tests/cpu_core_test.cpp)
+target_link_libraries(gai_cpu_core_test PRIVATE gai_core)
+gai_apply_cxx_flags(gai_cpu_core_test)
+add_test(NAME cpu_core COMMAND gai_cpu_core_test)
 add_executable(ghassan-ai      tools/inference_cli.cpp tools/model_loader.cpp tools/cli_common.cpp)
 add_executable(gai_train       tools/training_cli.cpp  tools/cli_common.cpp tools/model_loader.cpp)
 add_executable(gai_data        tools/data_prep_cli.cpp tools/cli_common.cpp tools/model_loader.cpp)
@@ -426,6 +431,11 @@ if(GAI_HAVE_CUDA)
     target_link_libraries(gai_cuda_attention_test PRIVATE gai_core)
     gai_apply_cxx_flags(gai_cuda_attention_test)
     add_test(NAME cuda_attention_parity COMMAND gai_cuda_attention_test)
+
+    add_executable(gai_cuda_parity_test tests/cuda_parity_test.cpp)
+    target_link_libraries(gai_cuda_parity_test PRIVATE gai_core)
+    gai_apply_cxx_flags(gai_cuda_parity_test)
+    add_test(NAME cuda_parity COMMAND gai_cuda_parity_test)
 endif()
 
 # ══════════════════════════════════════════════════════════════════════════════

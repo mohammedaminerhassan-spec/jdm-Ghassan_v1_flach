@@ -42,6 +42,9 @@ void mamba_free_workspace() {
     g_mamba_ws_bytes = 0;
 }
 
+// thread_cleanup() is now centralized in cuda_utils.cu
+// void thread_cleanup() { mamba_free_workspace(); }
+
 __device__ __forceinline__ float block_reduce_sum(float v, float* smem, int lane,
                                                    int nthr) {
     for (int off = 16; off > 0; off >>= 1)

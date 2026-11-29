@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/common.h"
 #include "core/signals.h"
+#include "core/model_parallel.h"
 #include "format/hf_checkpoint.h"
 #ifdef GAI_CUDA
 #include <cuda_runtime.h>
@@ -1740,6 +1741,9 @@ void Trainer::run_stage() {
 }
 
 void Trainer::init_distributed() {
+    // Initialize Model Parallel context first
+    init_model_parallel();
+    
     {
         const char* ws = std::getenv("WORLD_SIZE");
         int env_ws = ws ? std::atoi(ws) : 1;
@@ -1837,6 +1841,53 @@ void Trainer::init_distributed() {
 #endif
 }
 
+void Trainer::init_model_parallel() {
+    // Initialize ModelParallelContext from environment
+    ModelParallelConfig mp_cfg;
+    
+    // Parse environment variables
+    const char* tp_env = std::getenv("TENSOR_PARALLEL_SIZE");
+    const char* pp_env = std::getenv("PIPELINE_PARALLEL_SIZE");
+    
+    mp_cfg.tensor_parallel_size = tp_env ? std::atoi(tp_env) : 1;
+    mp_cfg.pipeline_parallel_size = pp_env ? std::atoi(pp_env) : 1;
+    
+    // Get world size from distributed context or env
+    int world_size = 1;
+    if (dist_ && dist_->world_size() > 1) {
+        world_size = dist_->world_size();
+    } else {
+        const char* ws = std::getenv("WORLD_SIZE");
+        world_size = ws ? std::atoi(ws) : 1;
+    }
+    
+    mp_cfg.data_parallel_size = world_size / (mp_cfg.tensor_parallel_size * mp_cfg.pipeline_parallel_size);
+    if (mp_cfg.data_parallel_size < 1) mp_cfg.data_parallel_size = 1;
+    
+    // Verify configuration
+    int total = mp_cfg.tensor_parallel_size * mp_cfg.pipeline_parallel_size * mp_cfg.data_parallel_size;
+    GAI_CHECK(total <= (dist_ ? dist_->world_size() : world_size),
+              strfmt("TP * PP * DP (%d) exceeds world size (%d)", total, world_size));
+    
+    if (mp_cfg.enabled()) {
+        log_info(strfmt("[model_parallel] TP=%d PP=%d DP=%d (world=%d)",
+                        mp_cfg.tensor_parallel_size, mp_cfg.pipeline_parallel_size,
+                        mp_cfg.data_parallel_size, world_size));
+        
+        // Initialize model parallel context
+        bool ok = model_parallel_context().init(mp_cfg);
+        GAI_CHECK(ok, "Failed to initialize model parallel context");
+        
+        // Set model parallel on the model
+        model_.set_tensor_parallel(model_parallel_context().info().tp_rank,
+                                   model_parallel_context().info().tp_size);
+        model_.set_pipeline_parallel(model_parallel_context().info().pp_rank,
+                                     model_parallel_context().info().pp_size);
+    } else {
+        log_info("[model_parallel] disabled (TP=1, PP=1)");
+    }
+}
+
 void Trainer::sync_gradients() {
 #ifdef GAI_CUDA
     if (!dist_ || dist_->world_size() <= 1) return;
@@ -1898,6 +1949,30 @@ void Trainer::sync_gradients() {
             off += it.n;
         }
     }
+    
+    // Tensor Parallel: all-reduce row-parallel gradients (wo, w_down, moe_down, sh_down)
+    if (model_parallel_context().initialized() && 
+        model_parallel_context().config().tensor_parallel_size > 1) {
+        for (Parameter* p : model_.parameters()) {
+            if (!p->g.defined() || p->frozen) continue;
+            if (p->g.device() != Device::CUDA) continue;
+            GAI_CHECK(p->g.dtype() == DType::F32, "TP gradient must be FP32");
+            
+            // Check if this parameter uses row-parallel linear
+            bool is_row_parallel = (p->name.find(".wo.") != std::string::npos) ||
+                                   (p->name.find(".w_down.") != std::string::npos) ||
+                                   (p->name.find(".moe_down.") != std::string::npos) ||
+                                   (p->name.find(".sh_down.") != std::string::npos) ||
+                                   (p->name.find(".mamba_out_proj.") != std::string::npos);
+            
+            if (is_row_parallel) {
+                size_t numel = static_cast<size_t>(p->g.numel());
+                if (numel > 0) {
+                    model_parallel_context().tp_all_reduce_sum(p->g.f32(), numel);
+                }
+            }
+        }
+    }
 
 #else
     (void)dist_; (void)model_;
@@ -1926,6 +2001,53 @@ void Trainer::sync_model() {
         }
     }
     dist_->barrier();
+    
+    // Tensor Parallel: broadcast column-parallel weights from TP rank 0
+    if (model_parallel_context().initialized() && 
+        model_parallel_context().config().tensor_parallel_size > 1) {
+        if (model_parallel_context().info().tp_rank == 0) {
+            for (Parameter* p : model_.parameters()) {
+                if (!p->w.defined()) continue;
+                
+                // Check if this parameter uses column-parallel linear
+                bool is_col_parallel = (p->name.find(".wq.") != std::string::npos) ||
+                                       (p->name.find(".wk.") != std::string::npos) ||
+                                       (p->name.find(".wv.") != std::string::npos) ||
+                                       (p->name.find(".w_gate.") != std::string::npos) ||
+                                       (p->name.find(".w_up.") != std::string::npos) ||
+                                       (p->name.find(".moe_gate.") != std::string::npos) ||
+                                       (p->name.find(".moe_up.") != std::string::npos) ||
+                                       (p->name.find(".sh_gate.") != std::string::npos) ||
+                                       (p->name.find(".sh_up.") != std::string::npos) ||
+                                       (p->name.find(".mamba_in_proj.") != std::string::npos);
+                
+                if (is_col_parallel) {
+                    size_t numel = static_cast<size_t>(p->w.numel());
+                    if (numel > 0) {
+                        const int tp_size = model_parallel_context().config().tensor_parallel_size;
+                        if (p->w.dtype() == DType::F16) {
+                            // Convert FP16 to FP32, all-gather, convert back
+                            std::vector<float> src_f32(numel);
+                            const u16* src = static_cast<const u16*>(p->w.data_ptr());
+                            for (size_t i = 0; i < numel; ++i) src_f32[i] = fp16_to_fp32(src[i]);
+                            
+                            std::vector<float> dst_f32(numel * tp_size);
+                            model_parallel_context().tp_all_gather(src_f32.data(), dst_f32.data(), numel);
+                            
+                            u16* dst = static_cast<u16*>(p->w.data_ptr());
+                            for (size_t i = 0; i < dst_f32.size(); ++i) dst[i] = fp32_to_fp16(dst_f32[i]);
+                        } else {
+                            model_parallel_context().tp_all_gather(
+                                static_cast<const float*>(p->w.data_ptr()),
+                                static_cast<float*>(p->w.data_ptr()),
+                                numel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 #else
     (void)dist_; (void)model_;
 #endif

@@ -313,5 +313,8 @@ void vit_spatial_pool_2x2(const float* in_patches, float* out_pooled, int S, int
 void vit_attention_forward(const float* qkv, float* scores_buf, float* ctx,
                            int P, int H, int hd, float scale);
 
+// Thread-local cleanup: call at thread exit to free thread-local pools
+void thread_cleanup();
+
 }
 }

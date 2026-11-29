@@ -193,6 +193,8 @@ void* cublas_handle() {
 
 int cublas_device() { return g_cublas_dev; }
 
+void thread_cleanup();
+
 void shutdown() {
     // Destroy every thread's handle, restoring each handle's device first.
     {
@@ -209,6 +211,7 @@ void shutdown() {
     cuda_ops::free_sampling_workspace();
     cuda_ops::moe_free_workspace();
     cuda_ops::phase_shutdown();
+    thread_cleanup();
 
     if (g_initialized) {
         cudaDeviceSynchronize();
@@ -216,6 +219,17 @@ void shutdown() {
         if (r && (r[0] == '1' || r[0] == 'y' || r[0] == 'Y')) cudaDeviceReset();
     }
     g_initialized = false;
+}
+
+void thread_cleanup() {
+    // Call all thread-local cleanup functions
+    cuda_ops::phase_shutdown();
+    cuda_ops::free_sampling_workspace();
+    cuda_ops::free_quant_scratch();
+    cuda_ops::free_workspace();
+    cuda_ops::moe_free_workspace();
+    cuda_ops::mamba_free_workspace();
+    // attn_free_pool is called by free_workspace
 }
 
 }

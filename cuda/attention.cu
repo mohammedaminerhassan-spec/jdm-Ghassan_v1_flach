@@ -113,6 +113,9 @@ void attn_free_pool() {
     }
 }
 
+// thread_cleanup() is now centralized in cuda_utils.cu
+// void thread_cleanup() { attn_free_pool(); }
+
 __global__ void k_attn_cvt_flat(const float* __restrict__ src, __half* __restrict__ dst, i64 n) {
     i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);

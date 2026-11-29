@@ -9,6 +9,8 @@
 #include <omp.h>
 #endif
 
+using namespace gai;
+
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -1180,9 +1182,56 @@ void Model::set_rope_runtime(float scale, float yarn_mscale) {
     cfg_.rope_yarn_mscale = yarn_mscale;
     cfg_.validate();
     rebuild_rope_cache();
+    // Invalidate FP16 weight cache since rope frequencies changed
+    if (fp16_weight_cache_) {
+        invalidate_fp16_cache();
+        enable_fp16_weight_cache(true);
+    }
     log_info(strfmt("[rope] runtime scale=%.3f mscale=%.3f theta=%.1f",
                     (double)scale, (double)rope_mscale_local(cfg_),
                     (double)rope_theta_eff_local(cfg_)));
+}
+
+void Model::shard_weights_for_tp() {
+    // Shard column-parallel weights (output dim split)
+    // Shard row-parallel weights (input dim split)
+    // This is a placeholder - actual sharding depends on layer type
+    log_info("[model] Sharding weights for tensor parallel (tp_size=" + std::to_string(tp_size_) + ")");
+    
+    // Column-parallel: wq, wk, wv, w_gate, w_up, moe_gate, moe_up, sh_gate, sh_up
+    // These have output dimension split across TP ranks
+    // Row-parallel: wo, w_down, moe_down, sh_down
+    // These have input dimension split across TP ranks
+    // All-reduce needed after row-parallel
+    
+    // For now, just log - full implementation requires weight reshaping
+    log_warn("[model] Tensor parallel weight sharding not fully implemented yet");
+}
+
+void Model::set_tensor_parallel(int tp_rank, int tp_size) {
+    tp_rank_ = tp_rank;
+    tp_size_ = tp_size;
+    log_info(strfmt("[model] Tensor Parallel: rank=%d/%d", tp_rank, tp_size));
+    
+    // Shard weights for tensor parallel
+    if (tp_size > 1) {
+        shard_weights_for_tp();
+    }
+}
+
+void Model::set_pipeline_parallel(int pp_rank, int pp_size) {
+    pp_rank_ = pp_rank;
+    pp_size_ = pp_size;
+    log_info(strfmt("[model] Pipeline Parallel: rank=%d/%d", pp_rank, pp_size));
+    
+    // Allocate pipeline communication buffers
+    if (pp_size > 1) {
+        // Use max_seq_len as sequence length, batch_size = 1 for buffer sizing
+        const size_t buf_size = static_cast<size_t>(1) * 
+                                cfg_.max_seq_len * cfg_.hidden_size;
+        pp_recv_buf_ = Tensor({static_cast<i64>(buf_size)}, DType::F32, device_);
+        pp_send_buf_ = Tensor({static_cast<i64>(buf_size)}, DType::F32, device_);
+    }
 }
 
 std::string ParamReport::to_string(const ModelConfig& cfg) const {
@@ -1300,6 +1349,10 @@ void Model::merge_lora() {
     }
 
     mark_weights_dirty();
+    // Rebuild FP16 weight cache since base weights changed
+    if (fp16_weight_cache_) {
+        enable_fp16_weight_cache(true);
+    }
     log_info(strfmt("[lora] merged %d adapters into the base weights", (int)jobs.size()));
 }
 
@@ -2444,7 +2497,6 @@ double Model::forward_backward(const i32* ids, const i32* targets, int B, int T,
         ops::sce_accumulate(dev, logits_c, targets + r0, dlogits_c,
                             Cr, V, cfg_.z_loss_scale);
         float chunk_dscale = eff_scale;
-        if (cfg_.logits_scaling != 1.0f) chunk_dscale /= cfg_.logits_scaling;
         if (chunk_dscale != 1.0f) ops::scale_inplace(dev, dlogits_c, chunk_dscale, Cr * V);
         if (is_half_or_quant(lm_head().w))
             ops::linear_backward_half(dev, hnorm_full + r0 * d, weight16(dev, lm_head().w, 0), dlogits_c,
@@ -2680,9 +2732,6 @@ double Model::forward_backward(const i32* ids, const i32* targets, int B, int T,
                                      cfg_.mamba_d_conv, cfg_.rms_eps, segment_ids);
                 }
             }
-
-            ops::rmsnorm_backward(dev, act.saved_x[sl].f32(), L.attn_norm.w.f32(), act.dxb.f32(),
-                                  act.saved_rrms1[sl].f32(), act.dx.f32(), gptr(L.attn_norm.g), N, d);
         } else {
 
         ops::zero(dev, act.dattout.f32(), N * qd);
@@ -2909,4 +2958,4 @@ bool Model::load_raw(const std::string& path) {
     return true;
 }
 
-}
+} // namespace gai

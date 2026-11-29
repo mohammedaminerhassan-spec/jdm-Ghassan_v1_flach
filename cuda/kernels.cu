@@ -100,6 +100,9 @@ void free_sampling_workspace() {
     g_topk_cap = 0;
 }
 
+// thread_cleanup() is now centralized in cuda_utils.cu
+// void thread_cleanup() { free_sampling_workspace(); free_quant_scratch(); free_workspace(); attn_free_pool(); }
+
 static bool g_fp16_gemm = true;
 void set_fp16_gemm(bool on) { g_fp16_gemm = on; }
 bool fp16_gemm_enabled() { return g_fp16_gemm; }
@@ -1487,10 +1490,22 @@ void topk_select(const float* logits, int V, int K, float* out_vals, i32* out_id
     GAI_CHECK(V >= K, "topk_select: vocab too small for K");
     GAI_CHECK(V <= 262144, "topk_select: vocab exceeds maximum supported size (262,144)");
 
-    const int G = (V < 64) ? 1 : 64;
-    const int chunk = (V + G - 1) / G;
-    const int chunk_pad = ((chunk + 31) / 32) * 32;
-    const size_t shmem_bytes = static_cast<size_t>(chunk_pad) * (sizeof(float) + sizeof(i32));
+    // Limit shared memory usage for T4 (48KB limit)
+    // chunk_pad * (sizeof(float) + sizeof(i32)) <= 48KB
+    int G = (V < 64) ? 1 : 64;
+    int chunk = (V + G - 1) / G;
+    int chunk_pad = ((chunk + 31) / 32) * 32;
+    size_t shmem_bytes = static_cast<size_t>(chunk_pad) * (sizeof(float) + sizeof(i32));
+    
+    // Reduce G if shared memory would exceed 48KB (leaving margin for other uses)
+    const size_t MAX_SHMEM = 48 * 1024;
+    while (shmem_bytes > MAX_SHMEM && G > 1) {
+        G /= 2;
+        chunk = (V + G - 1) / G;
+        chunk_pad = ((chunk + 31) / 32) * 32;
+        shmem_bytes = static_cast<size_t>(chunk_pad) * (sizeof(float) + sizeof(i32));
+    }
+    
     const int need = G * K;
 
     if (!g_topk_tv || !g_topk_ti || g_topk_cap < need) {

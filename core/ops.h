@@ -101,6 +101,9 @@ void linear_backward(Device dev, const float* x, const float* w, const float* dy
 void linear_backward_half(Device dev, const float* x, const u16* w, const float* dy,
                           float* dx, float* dw, int M, int K, int N);
 
+// fp16 GEMM: A=f32, B=fp16 (u16), C=f32 (for tensor parallel)
+void gemm_nn_half(Device dev, const float* A, const u16* B, float* C, int M, int N, int K);
+
 void add(Device dev, const float* a, const float* b, float* out, i64 n);
 void add_inplace(Device dev, float* a, const float* b, i64 n);
 void add_bias(Device dev, const float* b, float* y, i64 rows, int cols);
@@ -384,6 +387,20 @@ void vit_extract_patches(Device dev, const float* pixels_chw, float* patches,
 void vit_spatial_pool_2x2(Device dev, const float* in_patches, float* out_pooled, int S, int D);
 void vit_attention_forward(Device dev, const float* qkv, float* scores_buf, float* ctx,
                            int P, int H, int hd, float scale);
+
+// Tensor Parallel Linear Operations
+void linear_column_parallel(Device dev,
+                            const float* x, const float* w, float* y,
+                            int M, int K, int N_per_tp);
+void linear_row_parallel(Device dev,
+                         const float* x, const float* w, float* y,
+                         int M, int K_per_tp, int N);
+void linear_column_parallel_fp16(Device dev,
+                                 const float* x, const u16* w, float* y,
+                                 int M, int K, int N_per_tp);
+void linear_row_parallel_fp16(Device dev,
+                              const float* x, const u16* w, float* y,
+                              int M, int K_per_tp, int N);
 
 }
 }

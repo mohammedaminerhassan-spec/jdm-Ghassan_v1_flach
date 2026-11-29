@@ -301,6 +301,21 @@ public:
     void to(Device dev);
     void set_rope_runtime(float scale, float yarn_mscale);
     const float* rope_inv_freq_ptr() const;
+    
+    // Model Parallel API
+    void set_tensor_parallel(int tp_rank, int tp_size);
+    void set_pipeline_parallel(int pp_rank, int pp_size);
+    void shard_weights_for_tp();
+    bool tensor_parallel_enabled() const { return tp_size_ > 1; }
+    bool pipeline_parallel_enabled() const { return pp_size_ > 1; }
+    int tp_rank() const { return tp_rank_; }
+    int tp_size() const { return tp_size_; }
+    int pp_rank() const { return pp_rank_; }
+    int pp_size() const { return pp_size_; }
+    
+    // Pipeline communication buffers
+    Tensor& pp_recv_buffer() { return pp_recv_buf_; }
+    Tensor& pp_send_buffer() { return pp_send_buf_; }
 
     Tensor& forward(const i32* ids, int B, int T, Activations& act,
                     const i32* segment_ids = nullptr,
@@ -436,6 +451,14 @@ private:
     Parameter                final_norm_;
     std::vector<LayerParams> layers_;
     std::vector<Parameter*>  params_;
+    
+    // Model Parallel state
+    int tp_rank_ = 0;
+    int tp_size_ = 1;
+    int pp_rank_ = 0;
+    int pp_size_ = 1;
+    Tensor pp_recv_buf_;
+    Tensor pp_send_buf_;
 };
 
 }

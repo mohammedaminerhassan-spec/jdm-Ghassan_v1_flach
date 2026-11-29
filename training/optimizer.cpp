@@ -310,7 +310,7 @@ namespace {
 constexpr float kNSa = 1.5f, kNSb = -0.5f;
 }
 
-void Muon::orthogonalize(const float* G, float* O, int rows, int cols) {
+void Muon::orthogonalize(const float* G, float* O, int rows, int cols, const Tensor* momentum_buffer) {
     Device dev = model_.device();
     GAI_CHECK(rows > 0 && cols > 0, "orthogonalize: empty shape");
     GAI_CHECK(G != nullptr && O != nullptr, "orthogonalize: null pointer");
@@ -334,10 +334,14 @@ void Muon::orthogonalize(const float* G, float* O, int rows, int cols) {
     float* A = base + omax_rc_ * 2;
 
     ops::copy(dev, O, G, rc);
- 
+  
     const double frob = std::sqrt(ops::global_sq_norm(dev, O, rc));
     if (!std::isfinite(frob)) {
         // Momentum is non-finite: do not propagate it into the parameters.
+        // Decay momentum to prevent accumulation of garbage
+        if (momentum_buffer) {
+            ops::scale_inplace(dev, const_cast<float*>(momentum_buffer->f32()), cfg_.beta1, rc);
+        }
         ops::zero(dev, O, rc);
         note();
         return;
@@ -345,6 +349,12 @@ void Muon::orthogonalize(const float* G, float* O, int rows, int cols) {
     if (frob < 1e-12) {
         // Momentum is (effectively) zero: nothing to orthogonalize; leave O=0
         // so Muon::step's final `w -= lr*O` is a no-op (do NOT divide by frob).
+        // IMPORTANT: Decay momentum buffer to prevent unbounded accumulation
+        // when updates are skipped. This matches the mathematical expectation
+        // that m_t = beta1 * m_{t-1} + (1-beta1) * g_t with g_t ≈ 0.
+        if (momentum_buffer) {
+            ops::scale_inplace(dev, const_cast<float*>(momentum_buffer->f32()), cfg_.beta1, rc);
+        }
         ops::zero(dev, O, rc);
         note();
         return;
@@ -477,7 +487,7 @@ double Muon::step(float lr, float grad_scale) {
             ops::add_inplace(dev, m_[i].f32(), Ostage, p->numel());
             const int rows = static_cast<int>(p->shape[0]);
             const int cols = static_cast<int>(p->shape[1]);
-            orthogonalize(m_[i].f32(), Ostage, rows, cols);
+            orthogonalize(m_[i].f32(), Ostage, rows, cols, &m_[i]);
 
             if (wd != 0.0f) ops::scale_inplace(dev, p->w.f32(), 1.0f - lr * wd, p->numel());
             ops::scale_inplace(dev, Ostage, -lr, p->numel());

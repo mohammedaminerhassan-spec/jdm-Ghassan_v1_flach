@@ -2,6 +2,7 @@
 
 #include "core/common.h"
 #include <cmath>
+#include <vector>
 
 namespace gai {
 
@@ -83,12 +84,32 @@ public:
         has_spare_ = has_spare;
     }
 
+    // Global RNG state (thread-local) for gradient-checkpoint recomputation
+    static std::vector<u64> global_state();
+    static void set_global_state(const std::vector<u64>& state);
+
 private:
     static u64 rotl(u64 x, int k) { return (x << k) | (x >> (64 - k)); }
     u64   s_[4]{};
     float spare_     = 0.0f;
     bool  has_spare_ = false;
 };
+
+// Global (thread-local) RNG used by gradient checkpointing
+inline Rng& global_rng() {
+    static thread_local Rng rng(0x9E3779B97F4A7C15ULL);
+    return rng;
+}
+
+inline std::vector<u64> Rng::global_state() {
+    std::vector<u64> out(4);
+    global_rng().get_state(out.data());
+    return out;
+}
+
+inline void Rng::set_global_state(const std::vector<u64>& state) {
+    if (state.size() >= 4) global_rng().set_state(state.data());
+}
 
 inline u64 fnv1a64(const void* data, size_t n) {
     const u8* p = static_cast<const u8*>(data);

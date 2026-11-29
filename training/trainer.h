@@ -221,7 +221,8 @@ private:
     double loss_scale_cap() const;
 
     std::unique_ptr<DistributedContext> dist_;
-    void init_distributed();    void sync_gradients();
+    void init_distributed();
+    void init_model_parallel();    void sync_gradients();
     void sync_model();
     i64 sync_ntok_sum(i64 local);
 

@@ -1,10 +1,16 @@
 #include "core/ops.h"
 #include "core/ops_cpu.h"
 #include "core/common.h"
+#include "core/model_parallel.h"
 
 #ifdef GAI_CUDA
 #include "cuda/cuda_ops.h"
 #endif
+
+// Forward declaration
+namespace gai {
+ModelParallelContext& model_parallel_context();
+}
 
 #include <atomic>
 #include <chrono>
@@ -33,6 +39,11 @@ inline std::uint16_t load_u16(const std::uint8_t* p) {
 #define GAI_DISPATCH_RET(dev, call) \
     do { GAI_CHECK((dev) == Device::CPU, "CUDA tensor on CPU-only build"); return cpu::call; } while (0)
 #endif
+
+// Forward declaration
+namespace gai {
+ModelParallelContext& model_parallel_context();
+}
 
 namespace gai {
 namespace ops {
@@ -254,6 +265,21 @@ void linear_forward(Device dev, const float* x, const float* w, float* y, int M,
 
 void linear_forward_fp16(Device dev, const float* x, const u16* w, float* y, int M, int K, int N) {
     GAI_DISPATCH(dev, linear_forward_fp16(x, w, y, M, K, N));
+}
+
+void gemm_nn_half(Device dev, const float* A, const u16* B, float* C, int M, int N, int K) {
+    if (dev == Device::CPU) {
+        // CPU fallback: convert B to fp32 and call regular gemm
+        std::vector<float> B_f32(static_cast<size_t>(K) * N);
+        for (int i = 0; i < K * N; ++i) B_f32[i] = fp16_to_fp32(B[i]);
+        gemm(dev, false, false, M, N, K, 1.0f, A, K, B_f32.data(), N, 0.0f, C, N);
+        return;
+    }
+#ifdef GAI_CUDA
+    cuda_ops::gemm_nn_half(A, B, C, M, N, K);
+#else
+    GAI_FAIL("gemm_nn_half: CUDA device requested but the build has no CUDA support");
+#endif
 }
 
 void convert_f32_to_f16(Device dev, const float* src, u16* dst, i64 n) {
@@ -1336,6 +1362,77 @@ void vit_attention_forward(Device dev, const float* qkv, float* scores_buf, floa
         cpu::gemm(false, false, P, hd, P, 1.0f,
                   local_scores, P, vh, 3 * D, 0.0f, ctx + static_cast<size_t>(hh) * hd, D);
     }
+}
+
+// ==================== Tensor Parallel Linear Operations ====================
+
+void linear_column_parallel(Device dev,
+                            const float* x, const float* w, float* y,
+                            int M, int K, int N_per_tp) {
+    // Y = X @ W^T, where W is [N_per_tp, K] (column shard)
+    // X: [M, K], W: [N_per_tp, K], Y: [M, N_per_tp]
+    ops::gemm(dev, false, true, M, N_per_tp, K,
+              1.0f, x, K, w, K, 0.0f, y, N_per_tp);
+}
+
+void linear_row_parallel(Device dev,
+                         const float* x, const float* w, float* y,
+                         int M, int K_per_tp, int N) {
+    // Y = X_local @ W_local^T, then all-reduce
+    // X_local: [M, K_per_tp], W_local: [N, K_per_tp], Y: [M, N]
+    // This requires ModelParallelContext for all-reduce
+    
+    static thread_local std::vector<float> tp_buffer;
+    const size_t need = static_cast<size_t>(M) * N;
+    if (tp_buffer.size() < need) tp_buffer.resize(need);
+    
+    // Local GEMM
+    ops::gemm(dev, false, true, M, N, K_per_tp,
+              1.0f, x, K_per_tp, w, K_per_tp, 0.0f, tp_buffer.data(), N);
+    
+    // All-reduce across TP group
+    gai::model_parallel_context().tp_all_reduce_sum(tp_buffer.data(), need);
+    
+    // Copy to output
+    std::memcpy(y, tp_buffer.data(), need * sizeof(float));
+}
+
+void linear_column_parallel_fp16(Device dev,
+                                 const float* x, const u16* w, float* y,
+                                 int M, int K, int N_per_tp) {
+    // fp16 GEMM: A=f32, B=fp16 (u16), C=f32
+    // Note: gemm_nn_half expects B in column-major (no transpose), so we need to handle the transposition
+    // For column-parallel: Y = X @ W^T, W is [N_per_tp, K]
+    // We need Y = X @ W^T = (W @ X^T)^T
+    // Using gemm_nn_half with A=X^T, B=W, then transpose result
+    // But simpler: convert W to fp32 and use regular gemm with transpose
+    std::vector<float> w_f32(static_cast<size_t>(N_per_tp) * K);
+    for (int i = 0; i < N_per_tp * K; ++i) w_f32[i] = fp16_to_fp32(w[i]);
+    ops::gemm(dev, false, true, M, N_per_tp, K,
+              1.0f, x, K, w_f32.data(), K, 0.0f, y, N_per_tp);
+}
+
+void linear_row_parallel_fp16(Device dev,
+                              const float* x, const u16* w, float* y,
+                              int M, int K_per_tp, int N) {
+    
+    static thread_local std::vector<float> tp_buffer;
+    const size_t need = static_cast<size_t>(M) * N;
+    if (tp_buffer.size() < need) tp_buffer.resize(need);
+    
+    // Convert W to fp32 and use regular gemm
+    std::vector<float> w_f32(static_cast<size_t>(N) * K_per_tp);
+    for (int i = 0; i < N * K_per_tp; ++i) w_f32[i] = fp16_to_fp32(w[i]);
+    
+    // Local GEMM
+    ops::gemm(dev, false, true, M, N, K_per_tp,
+              1.0f, x, K_per_tp, w_f32.data(), K_per_tp, 0.0f, tp_buffer.data(), N);
+    
+    // All-reduce across TP group
+    gai::model_parallel_context().tp_all_reduce_sum(tp_buffer.data(), need);
+    
+    // Copy to output
+    std::memcpy(y, tp_buffer.data(), need * sizeof(float));
 }
 
 }

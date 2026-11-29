@@ -10,6 +10,7 @@ const char* dtype_name(DType t) {
         case DType::BF16: return "bf16";
         case DType::I32:  return "i32";
         case DType::I8:   return "i8";
+        case DType::U8:   return "u8";
         case DType::Q8_0: return "q8_0";
         case DType::Q4_0: return "q4_0";
         case DType::Q4_1: return "q4_1";
@@ -25,6 +26,7 @@ DType dtype_from_name(const std::string& s) {
     if (s == "bf16")                 return DType::BF16;
     if (s == "i32")                  return DType::I32;
     if (s == "i8"   || s == "int8")  return DType::I8;
+    if (s == "u8"   || s == "uint8")  return DType::U8;
     if (s == "q8_0" || s == "q8")    return DType::Q8_0;
     if (s == "q4_0" || s == "q4")    return DType::Q4_0;
     if (s == "q4_1")                 return DType::Q4_1;
@@ -50,6 +52,7 @@ size_t dtype_block_bytes(DType t) {
         case DType::BF16: return 2;
         case DType::U16:  return 2;
         case DType::I8:   return 1;
+        case DType::U8:   return 1;
         case DType::I64:  return 8;
         case DType::Q8_0: return sizeof(BlockQ8_0);
         case DType::Q4_0: return sizeof(BlockQ4_0);

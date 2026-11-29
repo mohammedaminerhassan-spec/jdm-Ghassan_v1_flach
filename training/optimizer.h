@@ -137,7 +137,7 @@ public:
         cfg_ = c;
     }
 
-    void orthogonalize(const float* G, float* O, int rows, int cols);
+    void orthogonalize(const float* G, float* O, int rows, int cols, const Tensor* momentum_buffer = nullptr);
 
 private:
 

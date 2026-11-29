@@ -1318,5 +1318,8 @@ void moe_free_workspace() {
     g_h_offsets_cap = 0;
 }
 
+// thread_cleanup() is now centralized in cuda_utils.cu
+// void thread_cleanup() { moe_free_workspace(); }
+
 }
 }
