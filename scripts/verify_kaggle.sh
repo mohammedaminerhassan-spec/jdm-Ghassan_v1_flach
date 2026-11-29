@@ -45,15 +45,21 @@ fi
 
 # 4) CUDA parity suites (run only when GPU is present)
 echo "[4/6] CUDA parity suites"
-if "$BIN/gai_cuda_attention_test" 2>&1 | grep -q "all tiled CUDA attention cases matched"; then
+ATT_OUT=$("$BIN/gai_cuda_attention_test" 2>&1)
+if echo "$ATT_OUT" | grep -q "all tiled CUDA attention cases matched"; then
     echo "  [OK]   CUDA attention parity"
 else
-    echo "  [FAIL] CUDA attention parity"; fail=1
+    echo "  [FAIL] CUDA attention parity"
+    echo "  ---- test output ----"; echo "$ATT_OUT" | tail -20; echo "  ---------------------"
+    fail=1
 fi
-if "$BIN/gai_cuda_parity_test" 2>&1 | grep -q "ALL CUDA PARITY TESTS PASSED"; then
+PAR_OUT=$("$BIN/gai_cuda_parity_test" 2>&1)
+if echo "$PAR_OUT" | grep -q "ALL CUDA PARITY TESTS PASSED"; then
     echo "  [OK]   CUDA gemm/rmsnorm parity"
 else
-    echo "  [FAIL] CUDA gemm/rmsnorm parity"; fail=1
+    echo "  [FAIL] CUDA gemm/rmsnorm parity"
+    echo "  ---- test output ----"; echo "$PAR_OUT" | tail -20; echo "  ---------------------"
+    fail=1
 fi
 
 # 5) CLI smoke tests

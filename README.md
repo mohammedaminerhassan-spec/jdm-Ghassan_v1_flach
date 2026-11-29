@@ -40,34 +40,34 @@ Ghassan v1 Flash is a **6.94-billion parameter hybrid foundation model** designe
                                   │
   ┌───────────────────────────────▼───────────────────────────────┐
   │  40-LAYER HYBRID RECURRENT BACKBONE                           │
-  │                                                              │
-  │  ┌────────────────────────────────────────────────────────┐  │
-  │  │ 36 × Mamba-2 SSM Layers                                │  │
-  │  │ • 1-D Selective State Space Discretization             │  │
-  │  │ • State Dimension d_state = 256, Expansion Factor E = 2│  │
-  │  │ • Memory Complexity: O(1) per token generation         │  │
-  │  └────────────────────────────────────────────────────────┘  │
-  │                              │                              │
-  │            (Interleaved at Layers 9, 19, 29, 39)            │
-  │                              │                              │
-  │  ┌────────────────────────────▼───────────────────────────┐  │
-  │  │ 4 × Grouped-Query Attention (GQA) Anchors              │  │
-  │  │ • 12 Query Heads (d_head = 128), 4 Key/Value Heads     │  │
-  │  │ • Global context fusion across long receptive fields   │  │
-  │  └────────────────────────────────────────────────────────┘  │
-  │                              │                              │
-  │  ┌────────────────────────────▼───────────────────────────┐  │
-  │  │ Sparse Mixture-of-Experts (MoE) Feed-Forward Block    │  │
-  │  │ • 64 Fine-Grained Routed Experts (Top-6 Gating)       │  │
-  │  │ • 1 Dedicated Shared Invariant Expert                 │  │
-  │  │ • SwiGLU Activation with RMS Pre-Normalization        │  │
-  │  └────────────────────────────────────────────────────────┘  │
-  │                              │                              │
-  └──────────────────────────────┼──────────────────────────────┘
+  │                                                               │
+  │  ┌────────────────────────────────────────────────────────┐   │
+  │  │ 36 × Mamba-2 SSM Layers                                │   │
+  │  │ • 1-D Selective State Space Discretization             │   │
+  │  │ • State Dimension d_state = 256, Expansion Factor E = 2│   │
+  │  │ • Memory Complexity: O(1) per token generation         │   │
+  │  └────────────────────────────────────────────────────────┘   │
+  │                              │                                │ 
+  │            (Interleaved at Layers 9, 19, 29, 39)              │
+  │                              │                                │
+  │  ┌────────────────────────────▼───────────────────────────┐   │ 
+  │  │ 4 × Grouped-Query Attention (GQA) Anchors              │   │ 
+  │  │ • 12 Query Heads (d_head = 128), 4 Key/Value Heads     │   │
+  │  │ • Global context fusion across long receptive fields   │   │
+  │  └────────────────────────────────────────────────────────┘   │
+  │                              │                                │
+  │  ┌────────────────────────────▼───────────────────────────┐   │
+  │  │ Sparse Mixture-of-Experts (MoE) Feed-Forward Block     │   │
+  │  │ • 64 Fine-Grained Routed Experts (Top-6 Gating)        │   │
+  │  │ • 1 Dedicated Shared Invariant Expert                  │   │
+  │  │ • SwiGLU Activation with RMS Pre-Normalization         │   │
+  │  └────────────────────────────────────────────────────────┘   │
+  │                              │                                │
+  └──────────────────────────────┼────────────────────────────────┘
                                  │
   ┌──────────────────────────────▼──────────────────────────────┐
-  │           Final RMSNorm & Language Model Head              │
-  │                Logit Projection Matrix [100352]            │
+  │           Final RMSNorm & Language Model Head               │
+  │                Logit Projection Matrix [100352]             │
   └──────────────────────────────┬──────────────────────────────┘
                                  ▼
                     Next-Token Probabilities
