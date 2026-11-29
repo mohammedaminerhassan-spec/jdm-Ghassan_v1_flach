@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this engine in your research or project, please cite it as below."
+type: software
+title: "Ghassan v1 Flash VL"
+abstract: >
+  A native C++20/CUDA hybrid inference and training engine combining Mamba-2
+  Selective State Space Models, Sparse Mixture-of-Experts, and Grouped-Query
+  Attention into a 6.94-billion parameter architecture. Zero Python runtime
+  dependency. Supports NVIDIA CUDA, AMD ROCm/HIP, Intel oneAPI/SYCL,
+  Google XLA/TPU, and x86-64 CPU with AVX-512/AVX2 vectorization.
+authors:
+  - family-names: "Erhassan"
+    given-names: "Mohammed Amine"
+    alias: "mohammedaminerhassan-spec"
+repository-code: "https://github.com/mohammedaminerhassan-spec/jdm-Ghassan_v1_flach"
+url: "https://huggingface.co/ghassan-ai/Ghassan-v1-Flash-GGUF"
+license: MIT
+version: "1.0.0"
+date-released: "2026-11-27"
+keywords:
+  - mamba2
+  - state-space-model
+  - mixture-of-experts
+  - grouped-query-attention
+  - cuda
+  - cpp20
+  - inference-engine
+  - training-engine
+  - hybrid-architecture
+  - quantization
+  - gguf
