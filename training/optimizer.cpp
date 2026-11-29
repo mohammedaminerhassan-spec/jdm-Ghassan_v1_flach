@@ -222,7 +222,8 @@ bool AdamW::load_state(std::istream& is, int state_version, bool exact) {
             !rd_f32(is, eps) || !rd_f32(is, wd) || !rd_f32(is, clip))
             return false;
         if (exact &&
-            (!opt_f32_same(b1, cfg_.beta1) || !opt_f32_same(b2, cfg_.beta2) ||
+            (!opt_f32_same(lr, cfg_.lr) ||
+             !opt_f32_same(b1, cfg_.beta1) || !opt_f32_same(b2, cfg_.beta2) ||
              !opt_f32_same(eps, cfg_.eps) || !opt_f32_same(wd, cfg_.weight_decay) ||
              !opt_f32_same(clip, cfg_.grad_clip))) {
             log_error(strfmt("exact resume: adamw hyperparams differ from checkpoint "
@@ -333,12 +334,30 @@ void Muon::orthogonalize(const float* G, float* O, int rows, int cols) {
     float* A = base + omax_rc_ * 2;
 
     ops::copy(dev, O, G, rc);
-
+ 
     const double frob = std::sqrt(ops::global_sq_norm(dev, O, rc));
-    if (!std::isfinite(frob) || frob < 1e-12) { note(); return; }
+    if (!std::isfinite(frob)) {
+        // Momentum is non-finite: do not propagate it into the parameters.
+        ops::zero(dev, O, rc);
+        note();
+        return;
+    }
+    if (frob < 1e-12) {
+        // Momentum is (effectively) zero: nothing to orthogonalize; leave O=0
+        // so Muon::step's final `w -= lr*O` is a no-op (do NOT divide by frob).
+        ops::zero(dev, O, rc);
+        note();
+        return;
+    }
     ops::scale_inplace(dev, O, static_cast<float>(1.0 / frob), rc);
-
-    const i64 saved_thr = ops::gemm_fp16_mnk_threshold();
+ 
+    // RAII guard: always restore the global FP16-GEMM threshold, even if one
+    // of the kernels below throws (GAI_CHECK/CU_CHECK). Without this a throw
+    // would leave g_mnk_threshold == (1<<60) and disable FP16 GEMMs globally.
+    struct GemmThrGuard {
+        i64 saved;
+        ~GemmThrGuard() { ops::set_gemm_fp16_mnk_threshold(saved); }
+    } gemm_thr_guard{ops::gemm_fp16_mnk_threshold()};
     ops::set_gemm_fp16_mnk_threshold((i64)1 << 60);
     for (int it = 0; it < cfg_.ns_steps; ++it) {
         if (tall) {
@@ -348,13 +367,12 @@ void Muon::orthogonalize(const float* G, float* O, int rows, int cols) {
             ops::gemm(dev, false, true, rows, rows, cols, 1.0f, O, cols, O, cols, 0.0f, A, rows);
             ops::gemm(dev, false, false, rows, cols, rows, 1.0f, A, rows, O, cols, 0.0f, T, cols);
         }
-
+ 
         ops::scale_inplace(dev, O, kNSa, rc);
         ops::scale_inplace(dev, T, kNSb, rc);
         ops::add_inplace(dev, O, T, rc);
         ++iters_done;
     }
-    ops::set_gemm_fp16_mnk_threshold(saved_thr);
     note();
 }
 
@@ -571,9 +589,10 @@ bool Muon::load_state(std::istream& is, int state_version, bool exact) {
     if (!is.read(reinterpret_cast<char*>(&ns), 4)) return false;
     i32 saved_min_ns = 0;
     if (fmt == 2 && !is.read(reinterpret_cast<char*>(&saved_min_ns), 4)) return false;
-
+ 
     if (exact) {
-        if (!opt_f32_same(b1, cfg_.beta1) || !opt_f32_same(b2, cfg_.beta2) ||
+        if (!opt_f32_same(lr, cfg_.lr) ||
+            !opt_f32_same(b1, cfg_.beta1) || !opt_f32_same(b2, cfg_.beta2) ||
             !opt_f32_same(eps, cfg_.eps) || !opt_f32_same(wd, cfg_.weight_decay) ||
             !opt_f32_same(clip, cfg_.grad_clip) || !opt_f32_same(vr, cfg_.vec_lr_ratio) ||
             ns != static_cast<i32>(cfg_.ns_steps)) {
@@ -595,7 +614,22 @@ bool Muon::load_state(std::istream& is, int state_version, bool exact) {
             log_warn("[ckpt] exact resume from pre-min_ns_dim checkpoint: cannot verify "
                      "muon min_ns_dim; continuing (moments shapes validated per-tensor)");
     }
-
+ 
+    // Restore scalar hyperparameters (exact mode already verified equality above;
+    // non-exact mode adopts the checkpoint's values). ns_steps clamped to the
+    // supported range; min_ns_dim is NOT restored (v_/scratch layout fixed at
+    // construction).
+    cfg_.lr = lr;
+    cfg_.beta1 = b1;
+    cfg_.beta2 = b2;
+    cfg_.eps = eps;
+    cfg_.weight_decay = wd;
+    cfg_.grad_clip = clip;
+    cfg_.vec_lr_ratio = vr;
+    if (ns < 1) ns = 1;
+    if (ns > 10) ns = 10;
+    cfg_.ns_steps = static_cast<int>(ns);
+ 
     std::vector<Tensor> sm(m_.size()), sv(v_.size());
     std::vector<u8> has_m(m_.size(), 0), has_v(v_.size(), 0);
     auto& params = model_.parameters();
@@ -754,7 +788,8 @@ bool Lion::load_state(std::istream& is, int state_version, bool exact) {
         if (!rd_f32(is, lr) || !rd_f32(is, b1) || !rd_f32(is, b2) ||
             !rd_f32(is, wd) || !rd_f32(is, clip)) return false;
         if (exact &&
-            (!opt_f32_same(b1, cfg_.beta1) || !opt_f32_same(b2, cfg_.beta2) ||
+            (!opt_f32_same(lr, cfg_.lr) ||
+             !opt_f32_same(b1, cfg_.beta1) || !opt_f32_same(b2, cfg_.beta2) ||
              !opt_f32_same(wd, cfg_.weight_decay) || !opt_f32_same(clip, cfg_.grad_clip))) {
             log_error(strfmt("exact resume: lion hyperparams differ from checkpoint "
                              "(ckpt beta1=%.6f beta2=%.6f wd=%.4f clip=%.3f vs "

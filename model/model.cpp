@@ -1706,9 +1706,12 @@ Activations Model::make_activations(int B, int T, bool with_grad, int ce_chunks)
             a.saved_xb2[s]    = mk({N, d},   device_, acc);
             a.saved_rrms2[s]  = mk({N},      device_, acc);
             if (moe) {
-                a.saved_gate[s]      = mk({N, K, E}, device_, acc);
-                a.saved_up[s]        = mk({N, K, E}, device_, acc);
-                a.saved_act[s]       = mk({N, K, E}, device_, acc);
+                // VRAM: do NOT persist gate/up/act per layer. They are
+                // recomputed from saved_xb2 in forward_backward via
+                // moe_forward_bias[_half] right before moe_backward, then
+                // reused from the shared scratch buffers (act.moe_*).
+                // Routing (probs/idx/w) is still saved: it is small and the
+                // backward pass needs the exact jittered routing decisions.
                 a.saved_moe_probs[s] = mk({N, ne},   device_, acc);
                 a.saved_moe_idx[s]   = mk_dt({N, K}, DType::I32);
                 a.saved_moe_w[s]     = mk({N, K},     device_, acc);
@@ -2326,7 +2329,7 @@ void Model::forward_body(const i32* ids, int B, int T, Activations& act,
                                       act.moe_gate.f32(), act.moe_up.f32(), act.moe_act.f32(),
                                       N, d, E, ne, K, cfg_.shared_width());
             }
-            if (train) {
+            if (train && act.saved_gate[sl].defined()) {
                 ops::copy(dev, act.saved_gate[sl].f32(), act.moe_gate.f32(), N * K * E);
                 ops::copy(dev, act.saved_up[sl].f32(),   act.moe_up.f32(),   N * K * E);
                 ops::copy(dev, act.saved_act[sl].f32(),  act.moe_act.f32(),  N * K * E);
@@ -2494,6 +2497,42 @@ double Model::forward_backward(const i32* ids, const i32* targets, int B, int T,
                 aux_scale_grad = cfg_.moe_aux_scale * eff_scale * static_cast<float>(ntok) /
                                  static_cast<float>(cfg_.num_layers > 0 ? cfg_.num_layers : 1);
             }
+            // VRAM: gate/up/act are NOT persisted. Recompute them from the
+            // saved layer input (saved_xb2) into the shared scratch buffers
+            // before the backward pass. Pass nullptr probs/idx/w to the
+            // recompute forward so it doesn't overwrite the saved jittered
+            // routing decisions used by moe_backward.
+            float* gate_ptr = act.saved_gate[sl].defined() ? act.saved_gate[sl].f32() : act.moe_gate.f32();
+            float* up_ptr   = act.saved_up[sl].defined()   ? act.saved_up[sl].f32()   : act.moe_up.f32();
+            float* act_ptr  = act.saved_act[sl].defined()  ? act.saved_act[sl].f32()  : act.moe_act.f32();
+            if (!act.saved_gate[sl].defined()) {
+                const float* bias = (cfg_.moe_aux_free && !moe_bias_.empty())
+                                        ? moe_bias_ptr(l) : nullptr;
+                if (is_half_or_quant(L.moe_gate.w)) {
+                    const WeightRef mg = weight_ref(dev, L.moe_gate.w, 0);
+                    const WeightRef mu = weight_ref(dev, L.moe_up.w, 1);
+                    const WeightRef md = weight_ref(dev, L.moe_down.w, 2);
+                    const WeightRef msg = L.sh_gate.w.defined() ? weight_ref(dev, L.sh_gate.w, 3) : WeightRef{};
+                    const WeightRef msu = L.sh_up.w.defined()   ? weight_ref(dev, L.sh_up.w, 4)   : WeightRef{};
+                    const WeightRef msd = L.sh_down.w.defined() ? weight_ref(dev, L.sh_down.w, 5) : WeightRef{};
+                    ops::moe_forward_bias_half(dev, act.saved_xb2[sl].f32(),
+                               L.router.w.f32(), bias,
+                               mg.ptr, mu.ptr, md.ptr, msg.ptr, msu.ptr, msd.ptr,
+                               act.ffn_out.f32(), nullptr, nullptr, nullptr,
+                               gate_ptr, up_ptr, act_ptr,
+                               N, d, E, ne, K, cfg_.shared_width(), mg.qkind);
+                } else {
+                    ops::moe_forward_bias(dev, act.saved_xb2[sl].f32(),
+                               L.router.w.f32(), bias,
+                               L.moe_gate.w.f32(), L.moe_up.w.f32(), L.moe_down.w.f32(),
+                               L.sh_gate.w.defined() ? L.sh_gate.w.f32() : nullptr,
+                               L.sh_up.w.defined()   ? L.sh_up.w.f32()   : nullptr,
+                               L.sh_down.w.defined() ? L.sh_down.w.f32() : nullptr,
+                               act.ffn_out.f32(), nullptr, nullptr, nullptr,
+                               gate_ptr, up_ptr, act_ptr,
+                               N, d, E, ne, K, cfg_.shared_width());
+                }
+            }
             ops::zero(dev, act.dxb.f32(), N * d);
             if (is_half_or_quant(L.moe_gate.w)) {
                 ops::moe_backward_half(dev, act.saved_xb2[sl].f32(), L.router.w.f32(),
@@ -2505,8 +2544,7 @@ double Model::forward_backward(const i32* ids, const i32* targets, int B, int T,
                               act.saved_moe_probs[sl].f32(),
                               act.saved_moe_idx[sl].i32p(),
                               act.saved_moe_w[sl].f32(),
-                              act.saved_gate[sl].f32(), act.saved_up[sl].f32(),
-                              act.saved_act[sl].f32(),
+                              gate_ptr, up_ptr, act_ptr,
                               aux_frac, aux_scale_grad,
                               dy_ffn, act.dxb.f32(),
                               gptr(L.router.g), gptr(L.moe_gate.g),
@@ -2525,8 +2563,7 @@ double Model::forward_backward(const i32* ids, const i32* targets, int B, int T,
                               act.saved_moe_probs[sl].f32(),
                               act.saved_moe_idx[sl].i32p(),
                               act.saved_moe_w[sl].f32(),
-                              act.saved_gate[sl].f32(), act.saved_up[sl].f32(),
-                              act.saved_act[sl].f32(),
+                              gate_ptr, up_ptr, act_ptr,
                               aux_frac, aux_scale_grad,
                               dy_ffn, act.dxb.f32(),
                               gptr(L.router.g), gptr(L.moe_gate.g),
