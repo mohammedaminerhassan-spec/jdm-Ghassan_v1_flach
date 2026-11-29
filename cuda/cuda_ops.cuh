@@ -4,7 +4,7 @@
 #include "cuda/warp_primitives.cuh"
 #include "cuda/cuda_graphs.cuh"
 #include "cuda/cuda_memory_pool.cuh"
-#include "cuda/quant_gemm.cuh"
+
 #include <utility>
 #include <vector>
 

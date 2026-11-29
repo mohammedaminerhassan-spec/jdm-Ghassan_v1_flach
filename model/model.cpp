@@ -1193,19 +1193,10 @@ void Model::set_rope_runtime(float scale, float yarn_mscale) {
 }
 
 void Model::shard_weights_for_tp() {
-    // Shard column-parallel weights (output dim split)
-    // Shard row-parallel weights (input dim split)
-    // This is a placeholder - actual sharding depends on layer type
-    log_info("[model] Sharding weights for tensor parallel (tp_size=" + std::to_string(tp_size_) + ")");
-    
-    // Column-parallel: wq, wk, wv, w_gate, w_up, moe_gate, moe_up, sh_gate, sh_up
-    // These have output dimension split across TP ranks
-    // Row-parallel: wo, w_down, moe_down, sh_down
-    // These have input dimension split across TP ranks
-    // All-reduce needed after row-parallel
-    
-    // For now, just log - full implementation requires weight reshaping
-    log_warn("[model] Tensor parallel weight sharding not fully implemented yet");
+    if (tp_size_ <= 1) return;
+    GAI_FAIL(strfmt("Tensor parallel weight sharding is not implemented for tp_size=%d. "
+                    "Set TENSOR_PARALLEL_SIZE=1 (or unset it), or implement shard_weights_for_tp() "
+                    "in model/model.cpp before enabling TP.", tp_size_));
 }
 
 void Model::set_tensor_parallel(int tp_rank, int tp_size) {

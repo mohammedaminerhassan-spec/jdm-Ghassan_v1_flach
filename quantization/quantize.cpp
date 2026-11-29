@@ -4,6 +4,7 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <atomic>
 
 #ifdef GAI_OPENMP
 #include <omp.h>
@@ -21,6 +22,7 @@ void quantize_q8_0(const float* src, void* dst, i64 n) {
     GAI_CHECK(n >= 0, "q8_0 element count must be non-negative");
     BlockQ8_0* out = static_cast<BlockQ8_0*>(dst);
     const i64 full = n / Q8_BLOCK;
+    std::atomic<i64> bad_blocks{0};
 #ifdef GAI_OPENMP
     #pragma omp parallel for schedule(static) if (full > 1024)
 #endif
@@ -34,6 +36,7 @@ void quantize_q8_0(const float* src, void* dst, i64 n) {
             if (a > amax) amax = a;
         }
         if (bad) {
+            bad_blocks.fetch_add(1, std::memory_order_relaxed);
             out[b].scale = fp32_to_fp16(0.0f);
             std::memset(out[b].q, 0, sizeof(out[b].q));
             continue;
@@ -46,6 +49,9 @@ void quantize_q8_0(const float* src, void* dst, i64 n) {
             out[b].q[i] = static_cast<i8>(std::clamp(q, -127, 127));
         }
     }
+    if (bad_blocks.load(std::memory_order_relaxed) != 0)
+        GAI_FAIL("quantize_q8_0: non-finite input (NaN/Inf) detected — refusing to "
+                 "silently zero data; fix the upstream weights before quantizing");
     const i64 rem = n % Q8_BLOCK;
     if (rem > 0) {
         const float* x = src + full * Q8_BLOCK;
@@ -56,11 +62,9 @@ void quantize_q8_0(const float* src, void* dst, i64 n) {
             const float a = std::fabs(x[i]);
             if (a > amax) amax = a;
         }
-        if (bad) {
-            out[full].scale = fp32_to_fp16(0.0f);
-            std::memset(out[full].q, 0, sizeof(out[full].q));
-            return;
-        }
+        if (bad)
+            GAI_FAIL("quantize_q8_0: non-finite input (NaN/Inf) in tail block — "
+                     "refusing to silently zero data");
         float scale = amax / 127.0f;
         float inv   = scale > 0.0f ? 1.0f / scale : 0.0f;
         out[full].scale = fp32_to_fp16(scale);
@@ -97,6 +101,7 @@ void quantize_q4_0(const float* src, void* dst, i64 n) {
     GAI_CHECK(n >= 0, "q4_0 element count must be non-negative");
     BlockQ4_0* out = static_cast<BlockQ4_0*>(dst);
     const i64 full = n / Q4_BLOCK;
+    std::atomic<i64> bad_blocks{0};
 #ifdef GAI_OPENMP
     #pragma omp parallel for schedule(static) if (full > 1024)
 #endif
@@ -113,6 +118,7 @@ void quantize_q4_0(const float* src, void* dst, i64 n) {
                 vmax = x[i];
             }
         }
+        if (bad) bad_blocks.fetch_add(1, std::memory_order_relaxed);
         if (bad || amax == 0.0f) {
             out[b].scale = fp32_to_fp16(0.0f);
             std::memset(out[b].q, 0x88, sizeof(out[b].q));
@@ -127,6 +133,9 @@ void quantize_q4_0(const float* src, void* dst, i64 n) {
             out[b].q[j] = static_cast<u8>((q1 << 4) | q0);
         }
     }
+    if (bad_blocks.load(std::memory_order_relaxed) != 0)
+        GAI_FAIL("quantize_q4_0: non-finite input (NaN/Inf) detected — refusing to "
+                 "silently zero data; fix the upstream weights before quantizing");
     const i64 rem = n % Q4_BLOCK;
     if (rem > 0) {
         const float* x = src + full * Q4_BLOCK;
@@ -141,7 +150,10 @@ void quantize_q4_0(const float* src, void* dst, i64 n) {
                 vmax = x[i];
             }
         }
-        if (bad || amax == 0.0f) {
+        if (bad)
+            GAI_FAIL("quantize_q4_0: non-finite input (NaN/Inf) in tail block — "
+                     "refusing to silently zero data");
+        if (amax == 0.0f) {
             out[full].scale = fp32_to_fp16(0.0f);
             std::memset(out[full].q, 0x88, sizeof(out[full].q));
             return;
@@ -193,6 +205,7 @@ void quantize_q4_1(const float* src, void* dst, i64 n) {
     GAI_CHECK(n >= 0, "q4_1 element count must be non-negative");
     BlockQ4_1* out = static_cast<BlockQ4_1*>(dst);
     const i64 full = n / Q4_BLOCK;
+    std::atomic<i64> bad_blocks{0};
 #ifdef GAI_OPENMP
     #pragma omp parallel for schedule(static) if (full > 1024)
 #endif
@@ -203,6 +216,7 @@ void quantize_q4_1(const float* src, void* dst, i64 n) {
         for (int i = 0; i < Q4_BLOCK; ++i)
             if (!std::isfinite(x[i])) { bad = true; break; }
         if (bad) {
+            bad_blocks.fetch_add(1, std::memory_order_relaxed);
             out[b].scale = fp32_to_fp16(0.0f);
             out[b].min = fp32_to_fp16(0.0f);
             std::memset(out[b].q, 0, sizeof(out[b].q));
@@ -220,6 +234,9 @@ void quantize_q4_1(const float* src, void* dst, i64 n) {
             out[b].q[i] = static_cast<u8>((q1 << 4) | q0);
         }
     }
+    if (bad_blocks.load(std::memory_order_relaxed) != 0)
+        GAI_FAIL("quantize_q4_1: non-finite input (NaN/Inf) detected — refusing to "
+                 "silently zero data; fix the upstream weights before quantizing");
     const i64 rem = n % Q4_BLOCK;
     if (rem > 0) {
         const float* x = src + full * Q4_BLOCK;
@@ -227,12 +244,9 @@ void quantize_q4_1(const float* src, void* dst, i64 n) {
         bool bad = false;
         for (i64 i = 0; i < rem; ++i)
             if (!std::isfinite(x[i])) { bad = true; break; }
-        if (bad) {
-            out[full].scale = fp32_to_fp16(0.0f);
-            out[full].min = fp32_to_fp16(0.0f);
-            std::memset(out[full].q, 0, sizeof(out[full].q));
-            return;
-        }
+        if (bad)
+            GAI_FAIL("quantize_q4_1: non-finite input (NaN/Inf) in tail block — "
+                     "refusing to silently zero data");
         float mn = x[0], mx = x[0];
         for (i64 i = 1; i < rem; ++i) { mn = std::min(mn, x[i]); mx = std::max(mx, x[i]); }
         float scale = (mx - mn) / 15.0f;

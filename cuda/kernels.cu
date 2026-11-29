@@ -35,7 +35,9 @@ struct SceAcc;
 static thread_local SceAcc* g_sce_acc = nullptr;
 
 static size_t round_ws(size_t bytes) {
-    const size_t chunk = (64ull << 20);
+    // 1 MiB granularity is enough to avoid frequent reallocation while not
+    // wasting up to 63 MiB per small workspace on a 16 GB T4.
+    const size_t chunk = (1ull << 20);
     return ((bytes + chunk - 1) / chunk) * chunk;
 }
 

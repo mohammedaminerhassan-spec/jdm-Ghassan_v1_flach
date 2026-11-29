@@ -153,7 +153,7 @@ static thread_local void*  g_moe_ws = nullptr;
 static thread_local size_t g_moe_ws_bytes = 0;
 
 static size_t moe_round(size_t bytes) {
-    const size_t chunk = (64ull << 20);
+    const size_t chunk = (1ull << 20);
     return ((bytes + chunk - 1) / chunk) * chunk;
 }
 

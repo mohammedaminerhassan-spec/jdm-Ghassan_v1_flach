@@ -109,7 +109,7 @@ void check_vram_budget(const ModelConfig& cfg, Device dev, int ctx, bool fp16_ca
         GAI_FAIL(strfmt("the model's estimated inference footprint is %s, but only %s of VRAM "
                         "is available for this load after a 10%% safety reserve "
                         "(%s free / %s total). Reduce --ctx, use --weight-f16 1, "
-                        "--weight-q4, or disable --fp16-cache.",
+                        "--weight-q4, or disable --no-fp16-cache.",
                         human_bytes(need).c_str(),
                         human_bytes(budget).c_str(),
                         human_bytes(available).c_str(),

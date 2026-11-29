@@ -19,7 +19,7 @@ static thread_local size_t   g_mamba_ws_bytes = 0;
 static float* mamba_workspace(size_t floats) {
     const size_t bytes = floats * sizeof(float);
     if (bytes <= g_mamba_ws_bytes) return static_cast<float*>(g_mamba_ws);
-    const size_t chunk = 64ull << 20;
+    const size_t chunk = 1ull << 20;
     size_t want = ((bytes + chunk - 1) / chunk) * chunk;
     // Never leave a freed pointer paired with the old capacity: on a failed
     // reallocation a retry must start from a clean, null state.
@@ -568,6 +568,10 @@ __global__ void k_mamba_scan_traj(const float* __restrict__ proj,
 
     float* mytraj = traj + (size_t)lrow * (size_t)(T + 1) * d_state;
 
+    // Backward recomputation assumes a zero initial SSM state. This holds for
+    // the trainer, which calls forward_body with reset_mamba_states=true, so
+    // k_mamba_scan also started from zero. If chunked/persistent-state
+    // training is added later, pass the forward's initial state here too.
     for (int j = lane; j < d_state; j += nthr) { sh_state[j] = 0.0f; mytraj[j] = 0.0f; }
     __syncthreads();
 

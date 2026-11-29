@@ -240,7 +240,7 @@ namespace {
 constexpr size_t kPhaseRing = 16384;
 struct PhaseSlot { cudaEvent_t s = nullptr, e = nullptr; int ph = -1; bool used = false; };
 thread_local std::vector<PhaseSlot> g_slots;
-size_t g_head = 0;
+thread_local size_t g_head = 0;
 void phase_pool() {
     if (!g_slots.empty()) return;
     g_slots.resize(kPhaseRing);

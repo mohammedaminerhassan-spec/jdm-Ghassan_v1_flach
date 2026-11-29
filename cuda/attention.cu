@@ -560,6 +560,37 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
                   bh * tt <= (std::numeric_limits<size_t>::max)() / sizeof(float),
                   "cuda attention_ex: score workspace overflow");
     }
+    // Fast path: flash attention tiled kernel when we don't need to
+    // materialize the [B,H,T,T] score matrix. Saves BH*T*T*4 bytes of VRAM
+    // and two batched-GEMM passes. Used by training forward (probs==nullptr)
+    // and by any caller that only needs the attention output. Requires
+    // segment_ids == nullptr because the tiled kernel does not implement
+    // packed-sequence (cross-document) masking.
+    if (probs == nullptr && segment_ids == nullptr) {
+        const unsigned q_blocks = static_cast<unsigned>(
+            (T + FLASH_Q_TILE - 1) / FLASH_Q_TILE);
+        const dim3 grid(q_blocks, static_cast<unsigned>(H),
+                        static_cast<unsigned>(B));
+        if (hd <= 64) {
+            const size_t shared_bytes =
+                2ull * 64ull * static_cast<size_t>(hd) * sizeof(float);
+            k_attn_flash_tiled<64><<<grid, FLASH_THREADS, shared_bytes>>>(
+                q, k, v, false, out, T, T, H, KV, hd,
+                0, scale, window);
+        } else {
+            const size_t shared_bytes =
+                2ull * 32ull * static_cast<size_t>(hd) * sizeof(float);
+            k_attn_flash_tiled<32><<<grid, FLASH_THREADS, shared_bytes>>>(
+                q, k, v, false, out, T, T, H, KV, hd,
+                0, scale, window);
+        }
+        CU_CHECK2(cudaGetLastError());
+        return;
+    }
+
+    // Slow path: materialize the full [B,H,T,T] score matrix. Required when
+    // probs != nullptr (caller consumes the softmax output) or when
+    // segment_ids are present (packed-sequence masking).
     const int group = H / KV;
     const int BH = B * H;
     float* S = probs;

@@ -51,40 +51,10 @@ Tensor GradientCheckpoint::transformer_block_checkpoint(
     const Tensor* segment_ids,
     Device dev,
     bool is_granite_mamba) {
-    
-    if (!s_enabled || !x.defined()) {
-        // Checkpointing disabled or invalid input
-        return Tensor();
-    }
-    
-    // Save inputs to CPU (or keep on device if memory allows)
-    Tensor x_cpu = save_to_cpu(x);
-    Tensor pos_cpu = save_to_cpu(pos);
-    Tensor seg_cpu = segment_ids ? save_to_cpu(*segment_ids) : Tensor();
-    
-    s_saved_bytes += x_cpu.nbytes() + pos_cpu.nbytes() + seg_cpu.nbytes();
-    
-    // Save RNG state for dropout/etc
-    RNGState rng = save_rng_state();
-    
-    // Register recomputation hook
-    register_backward([x_cpu, pos_cpu, seg_cpu, rng, &layer, cfg, dev, is_granite_mamba]() mutable {
-        restore_rng_state(rng);
-        
-        // Restore to device
-        Tensor x_dev = restore_to_device(x_cpu, dev);
-        Tensor pos_dev = restore_to_device(pos_cpu, dev);
-        Tensor seg_dev = seg_cpu.defined() ? restore_to_device(seg_cpu, dev) : Tensor();
-        
-        // Enable grad for recomputation
-        // ... run forward with grad ...
-        // This would call the actual forward_body logic
-    });
-    
-    // Run forward without grad (just compute outputs)
-    // Actual implementation would call the forward kernels directly
-    // For now, return placeholder
-    return Tensor();
+    if (!s_enabled) return Tensor();
+    GAI_FAIL("GradientCheckpoint::transformer_block_checkpoint: activation recomputation "
+             "is not implemented. Disable activation_checkpointing (set ckpt_segments<=1) "
+             "or implement recomputation in training/grad_checkpoint.cpp.");
 }
 
 Tensor GradientCheckpoint::mamba_layer_checkpoint(
@@ -94,25 +64,10 @@ Tensor GradientCheckpoint::mamba_layer_checkpoint(
     const Tensor& pos,
     const Tensor* segment_ids,
     Device dev) {
-    
-    if (!s_enabled || !x.defined()) return Tensor();
-    
-    Tensor x_cpu = save_to_cpu(x);
-    Tensor pos_cpu = save_to_cpu(pos);
-    Tensor seg_cpu = segment_ids ? save_to_cpu(*segment_ids) : Tensor();
-    
-    s_saved_bytes += x_cpu.nbytes() + pos_cpu.nbytes() + seg_cpu.nbytes();
-    RNGState rng = save_rng_state();
-    
-    register_backward([x_cpu, pos_cpu, seg_cpu, rng, &layer, cfg, dev]() mutable {
-        restore_rng_state(rng);
-        Tensor x_dev = restore_to_device(x_cpu, dev);
-        Tensor pos_dev = restore_to_device(pos_cpu, dev);
-        Tensor seg_dev = seg_cpu.defined() ? restore_to_device(seg_cpu, dev) : Tensor();
-        // Recompute mamba forward with grad
-    });
-    
-    return Tensor();
+    if (!s_enabled) return Tensor();
+    GAI_FAIL("GradientCheckpoint::mamba_layer_checkpoint: activation recomputation "
+             "is not implemented. Disable activation_checkpointing (set ckpt_segments<=1) "
+             "or implement recomputation in training/grad_checkpoint.cpp.");
 }
 
 // Specialized checkpoint for attention + FFN/MoE + Mamba sub-blocks
