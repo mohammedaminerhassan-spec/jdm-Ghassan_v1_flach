@@ -63,11 +63,15 @@ RecipeCost price_recipe(const ModelConfig& m, const TrainerConfig& t) {
     const bool lion  = (t.optimizer == "lion");
     const bool muon  = (t.optimizer == "muon");
     const size_t n_train = c.grads / sizeof(float);
-    size_t opt_b = (lion || muon) ? n_train * 4 : n_train * 8;
+    // Lion: m only (4 B/param). AdamW: m+v (8 B/param).
+    // Muon: m (4 B/param for ALL trainable params) + v (4 B/param for 1-D
+    // non-NS params) + scratch. Using 8 B/param is conservative and matches
+    // Model::plan_memory; the separate `muon_scratch` term below is added once.
+    size_t opt_b = lion ? n_train * 4 : n_train * 8;
     if (t.freeze_embeddings && m.lora_rank == 0) {
         const size_t per = static_cast<size_t>(m.vocab_size) *
                            static_cast<size_t>(m.hidden_size) *
-                           static_cast<size_t>((lion || muon) ? 4 : 8);
+                           static_cast<size_t>(lion ? 4 : 8);
         opt_b = (opt_b >= per) ? opt_b - per : 0;
     }
     if (muon) {

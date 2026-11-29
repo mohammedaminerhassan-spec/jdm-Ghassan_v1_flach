@@ -402,7 +402,8 @@ static void write_optimizer_snapshot(std::ostream& f, const OptimizerStateSnapsh
             wr(f, opt.adamw.lr); wr(f, opt.adamw.beta1); wr(f, opt.adamw.beta2);
             wr(f, opt.adamw.eps); wr(f, opt.adamw.weight_decay); wr(f, opt.adamw.grad_clip);
             for (size_t i = 0; i < count; ++i) {
-                u8 has = opt.first[i].defined() ? 1 : 0;
+                u8 has = (opt.first[i].defined() && i < opt.second.size() &&
+                          opt.second[i].defined()) ? 1 : 0;
                 wr(f, has);
                 if (!has) continue;
                 u64 ne = static_cast<u64>(opt.first[i].numel());
