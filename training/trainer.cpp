@@ -1851,7 +1851,7 @@ void Trainer::init_model_parallel() {
         errno = 0;
         char* end = nullptr;
         const long value = std::strtol(raw, &end, 10);
-        GAI_CHECK(errno == 0 && end != raw && *end == '\\0' &&
+        GAI_CHECK(errno == 0 && end != raw && *end == 0 &&
                   value >= 1 && value <= std::numeric_limits<int>::max(),
                   std::string(name) + " must be a positive integer");
         return static_cast<int>(value);
