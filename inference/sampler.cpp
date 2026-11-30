@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 
 namespace gai {
@@ -103,8 +104,29 @@ static void ban_no_repeat_ngram(float* logits, int vocab,
 }
 
 i32 Sampler::sample(float* logits, int vocab, const std::vector<i32>& history) {
-    GAI_CHECK(vocab > 0, "empty vocabulary");
+    GAI_CHECK(logits != nullptr && vocab > 0,
+              "sample requires non-null logits and a positive vocabulary");
+    for (int i = 0; i < vocab; ++i)
+        if (std::isnan(logits[i]))
+            logits[i] = -std::numeric_limits<float>::infinity();
     apply_penalties(logits, vocab, history);
+    int positive_infinities = 0;
+    for (int i = 0; i < vocab; ++i)
+        if (logits[i] == std::numeric_limits<float>::infinity())
+            ++positive_infinities;
+    if (positive_infinities > 0) {
+        u64 selected = rng_.below(static_cast<u64>(positive_infinities));
+        for (int i = 0; i < vocab; ++i) {
+            if (logits[i] == std::numeric_limits<float>::infinity()) {
+                if (selected == 0) return i;
+                --selected;
+            }
+        }
+    }
+    bool any_finite = false;
+    for (int i = 0; i < vocab; ++i)
+        any_finite = any_finite || std::isfinite(logits[i]);
+    if (!any_finite) return 0;
     if (cfg_.no_repeat_ngram > 0) ban_no_repeat_ngram(logits, vocab, history, cfg_.no_repeat_ngram);
 
     if (cfg_.greedy || cfg_.temperature <= 0.0f || cfg_.top_k == 1) {
@@ -205,10 +227,29 @@ i32 Sampler::sample(float* logits, int vocab, const std::vector<i32>& history) {
 
 i32 Sampler::sample_candidates(const float* vals, const i32* ids, int K) {
     GAI_CHECK(K > 0 && vals && ids, "sample_candidates: empty set");
-
+    int positive_infinities = 0;
+    for (int i = 0; i < K; ++i) {
+        GAI_CHECK(ids[i] >= 0, "sample_candidates: negative token ID");
+        if (std::isnan(vals[i])) continue;
+        if (vals[i] == std::numeric_limits<float>::infinity())
+            ++positive_infinities;
+    }
+    if (positive_infinities > 0) {
+        u64 selected = rng_.below(static_cast<u64>(positive_infinities));
+        for (int i = 0; i < K; ++i) {
+            if (vals[i] == std::numeric_limits<float>::infinity()) {
+                if (selected == 0) return ids[i];
+                --selected;
+            }
+        }
+    }
     scratch_.clear();
     scratch_.reserve(static_cast<size_t>(K));
-    for (int i = 0; i < K; ++i) scratch_.emplace_back(vals[i], ids[i]);
+    for (int i = 0; i < K; ++i) {
+        const float value = std::isnan(vals[i])
+            ? -std::numeric_limits<float>::infinity() : vals[i];
+        scratch_.emplace_back(value, ids[i]);
+    }
     std::sort(scratch_.begin(), scratch_.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
     return draw_from_scratch();
