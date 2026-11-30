@@ -81,9 +81,11 @@ void Tokenizer::build(const std::vector<std::string>& vocab,
     GAI_CHECK(opts.pad_id < 0 || valid_id(opts.pad_id),
               "tokenizer pad_id is outside the vocabulary");
     for (i32 id : opts.special_ids)
-        GAI_CHECK(valid_id(id), "tokenizer special token ID is outside the vocabulary");
+        if (id >= 0)
+            GAI_CHECK(valid_id(id), "tokenizer special token ID is outside the vocabulary");
     for (i32 id : opts.added_ids)
-        GAI_CHECK(valid_id(id), "tokenizer added token ID is outside the vocabulary");
+        if (id >= 0)
+            GAI_CHECK(valid_id(id), "tokenizer added token ID is outside the vocabulary");
 
     vocab_ = vocab;
     finalize_index();
