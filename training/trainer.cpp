@@ -1869,22 +1869,23 @@ void Trainer::init_model_parallel() {
     GAI_CHECK(total <= (dist_ ? dist_->world_size() : world_size),
               strfmt("TP * PP * DP (%d) exceeds world size (%d)", total, world_size));
     
-    if (mp_cfg.enabled()) {
+    if (mp_cfg.tensor_parallel_enabled() || mp_cfg.pipeline_parallel_enabled()) {
         log_info(strfmt("[model_parallel] TP=%d PP=%d DP=%d (world=%d)",
                         mp_cfg.tensor_parallel_size, mp_cfg.pipeline_parallel_size,
                         mp_cfg.data_parallel_size, world_size));
-        
-        // Initialize model parallel context
+
+        // Only true TP/PP requests initialize this context. DP is handled by
+        // DistributedContext; creating duplicate NCCL communicators here used
+        // to collide with its rendezvous file and duplicate collectives.
         bool ok = model_parallel_context().init(mp_cfg);
         GAI_CHECK(ok, "Failed to initialize model parallel context");
-        
-        // Set model parallel on the model
+
         model_.set_tensor_parallel(model_parallel_context().info().tp_rank,
                                    model_parallel_context().info().tp_size);
         model_.set_pipeline_parallel(model_parallel_context().info().pp_rank,
                                      model_parallel_context().info().pp_size);
     } else {
-        log_info("[model_parallel] disabled (TP=1, PP=1)");
+        log_info("[model_parallel] disabled (TP=1, PP=1; DDP uses DistributedContext)");
     }
 }
 
@@ -1899,7 +1900,10 @@ void Trainer::sync_gradients() {
     large.reserve(16);
     small.reserve(64);
     size_t small_total = 0;
-    
+
+    const bool tp_enabled = model_parallel_context().initialized() &&
+                            model_parallel_context().config().tensor_parallel_size > 1;
+
     for (Parameter* p : model_.parameters()) {
         if (!p->g.defined() || p->frozen) continue;
 
