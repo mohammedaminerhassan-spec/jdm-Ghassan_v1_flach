@@ -1194,10 +1194,9 @@ void Model::set_rope_runtime(float scale, float yarn_mscale) {
 
 void Model::shard_weights_for_tp() {
     if (tp_size_ <= 1) return;
-    log_warn(strfmt("[model] Tensor Parallel weight sharding not fully implemented for tp_size=%d; "
-                    "running without weight sharding (may OOM). "
-                    "Set TENSOR_PARALLEL_SIZE=1 or implement shard_weights_for_tp().", tp_size_));
-    // TODO: Implement column/row weight sharding for TP
+    GAI_FAIL(strfmt("Tensor Parallel weight sharding is not implemented for tp_size=%d. "
+                    "Set TENSOR_PARALLEL_SIZE=1 (or unset it) until column/row sharding "
+                    "and the matching collectives are implemented.", tp_size_));
 }
 
 void Model::set_tensor_parallel(int tp_rank, int tp_size) {

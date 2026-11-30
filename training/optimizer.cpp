@@ -361,21 +361,15 @@ void Muon::orthogonalize(const float* G, float* O, int rows, int cols, const Ten
     }
     ops::scale_inplace(dev, O, static_cast<float>(1.0 / frob), rc);
  
-    // RAII guard: always restore the global FP16-GEMM threshold, even if one
-    // of the kernels below throws (GAI_CHECK/CU_CHECK). Without this a throw
-    // would leave g_mnk_threshold == (1<<60) and disable FP16 GEMMs globally.
-    struct GemmThrGuard {
-        i64 saved;
-        ~GemmThrGuard() { ops::set_gemm_fp16_mnk_threshold(saved); }
-    } gemm_thr_guard{ops::gemm_fp16_mnk_threshold()};
-    ops::set_gemm_fp16_mnk_threshold((i64)1 << 60);
+    // Newton-Schulz orthogonalization is numerically sensitive: request FP32
+    // for these products only, without mutating the process-wide GEMM policy.
     for (int it = 0; it < cfg_.ns_steps; ++it) {
         if (tall) {
-            ops::gemm(dev, true, false, cols, cols, rows, 1.0f, O, cols, O, cols, 0.0f, A, cols);
-            ops::gemm(dev, false, false, rows, cols, cols, 1.0f, O, cols, A, cols, 0.0f, T, cols);
+            ops::gemm(dev, true, false, cols, cols, rows, 1.0f, O, cols, O, cols, 0.0f, A, cols, true);
+            ops::gemm(dev, false, false, rows, cols, cols, 1.0f, O, cols, A, cols, 0.0f, T, cols, true);
         } else {
-            ops::gemm(dev, false, true, rows, rows, cols, 1.0f, O, cols, O, cols, 0.0f, A, rows);
-            ops::gemm(dev, false, false, rows, cols, rows, 1.0f, A, rows, O, cols, 0.0f, T, cols);
+            ops::gemm(dev, false, true, rows, rows, cols, 1.0f, O, cols, O, cols, 0.0f, A, rows, true);
+            ops::gemm(dev, false, false, rows, cols, rows, 1.0f, A, rows, O, cols, 0.0f, T, cols, true);
         }
  
         ops::scale_inplace(dev, O, kNSa, rc);

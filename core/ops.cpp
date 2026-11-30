@@ -93,86 +93,17 @@ void set_gemm_bf16(bool on) {
 
 bool gemm_bf16_enabled() { return g_gemm_bf16.load(std::memory_order_relaxed); }
 
-// ============================================================================
-// GEMM Threshold Configuration for Tensor Core Utilization
-// ============================================================================
-// These thresholds determine when to use FP16/BF16 tensor cores vs FP32.
-// On modern GPUs (Ampere+), tensor cores provide 2-4x speedup for fp16.
-// However, small GEMMs suffer from conversion overhead and don't benefit.
-//
-// Architecture-specific thresholds:
-// - T4 (sm_75):  No BF16 tensor cores, high FP16 conversion cost -> higher threshold
-// - A100 (sm_80): Good fp16/BF16 tensor cores, lower threshold optimal
-// - H100 (sm_90): FP64 tensor cores, optimized thresholds
-// - B200/Superchip (sm_120): Latest tensor core features
-// ============================================================================
-
-// Default threshold: 64M elements for modern GPUs (Ampere+)
-// This ensures tensor cores are only used for substantial computations where they provide benefit
-static std::atomic<i64> g_mnk_threshold{67108864LL}; // 64M elements (default for Ampere+)
-
-// Architecture-specific thresholds (in elements)
-static constexpr i64 MNK_THRESHOLD_T4      = 134217728LL; // 128M - T4 has high conversion cost
-static constexpr i64 MNK_THRESHOLD_A100    = 268435456LL; // 256M - A100 optimized
-static constexpr i64 MNK_THRESHOLD_H100    = 67108864LL;  // 64M - H100 tensor cores
-static constexpr i64 MNK_THRESHOLD_B200    = 33554432LL;  // 32M - B200 latest arch
+// Keep the threshold as a cheap, user-configurable hot-path setting.
+// Device-specific thresholds must be selected by measured benchmarks, not guessed here.
+static std::atomic<i64> g_mnk_threshold{1024LL * 1024LL};
 
 void set_gemm_fp16_mnk_threshold(i64 mnk) {
     if (mnk < 0) mnk = 0;
     g_mnk_threshold.store(mnk, std::memory_order_relaxed);
 }
 
-i64 gemm_fp16_mnk_threshold() { 
-    // Runtime check for GPU architecture
-#ifdef GAI_CUDA
-    int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            i64 arch_threshold = 67108864LL; // Default 64M
-            if (prop.major == 7 && prop.minor == 5) {
-                // T4
-                arch_threshold = MNK_THRESHOLD_T4;
-            } else if (prop.major == 8 && prop.minor == 0) {
-                // A100
-                arch_threshold = MNK_THRESHOLD_A100;
-            } else if (prop.major == 9) {
-                // H100/H200
-                arch_threshold = MNK_THRESHOLD_H100;
-            } else if (prop.major >= 12) {
-                // B200/superchip
-                arch_threshold = MNK_THRESHOLD_B200;
-            }
-            i64 configured = g_mnk_threshold.load(std::memory_order_relaxed);
-            // Use the larger of configured or architecture-default to avoid overriding user settings
-            return (configured > arch_threshold) ? configured : arch_threshold;
-        }
-    }
-#endif
+i64 gemm_fp16_mnk_threshold() {
     return g_mnk_threshold.load(std::memory_order_relaxed);
-}
-
-// Helper function to get architecture-specific GEMM thresholds
-namespace {
-[[maybe_unused]] i64 get_arch_gemm_threshold() {
-#ifdef GAI_CUDA
-    int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            if (prop.major == 7 && prop.minor == 5) {
-                return MNK_THRESHOLD_T4;
-            } else if (prop.major == 8 && prop.minor == 0) {
-                return MNK_THRESHOLD_A100;
-            } else if (prop.major == 9) {
-                return MNK_THRESHOLD_H100;
-            } else if (prop.major >= 12) {
-                return MNK_THRESHOLD_B200;
-            }
-        }
-    }
-#endif
-    return MNK_THRESHOLD_A100; // Default
 }
 
 static std::atomic<u64> g_perf_gemm{0};
@@ -316,8 +247,17 @@ std::string perf_report() {
 
 void gemm(Device dev, bool ta, bool tb, int M, int N, int K, float alpha,
           const float* A, int lda, const float* B, int ldb,
-          float beta, float* C, int ldc) {
+          float beta, float* C, int ldc, bool force_fp32) {
     g_perf_gemm.fetch_add(1, std::memory_order_relaxed);
+#ifdef GAI_CUDA
+    if (dev == Device::CUDA) {
+        cuda_ops::gemm(ta, tb, M, N, K, alpha, A, lda, B, ldb,
+                       beta, C, ldc, force_fp32);
+        return;
+    }
+#endif
+    // Non-CUDA backends currently use their native GEMM precision policy.
+    (void)force_fp32;
     GAI_DISPATCH(dev, gemm(ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc));
 }
 

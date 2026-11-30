@@ -95,8 +95,8 @@ __global__ void k_flash_attn_hip(
     extern __shared__ float smem_acc[];  // size = hd * sizeof(float)
     float* acc = smem_acc;
     
-    if (threadIdx.x < hd) {
-        acc[threadIdx.x] = 0.0f;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        acc[d] = 0.0f;
     }
     __syncthreads();
 

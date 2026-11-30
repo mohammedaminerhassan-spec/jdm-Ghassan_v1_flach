@@ -69,7 +69,8 @@ void gemm(Device dev,
           const float* A, int lda,
           const float* B, int ldb,
           float beta,
-          float* C, int ldc);
+          float* C, int ldc,
+          bool force_fp32 = false);
 
 void linear_forward(Device dev, const float* x, const float* w, float* y, int M, int K, int N);
 

@@ -28,9 +28,8 @@ static constexpr int MAX_HD  = 128;
 static constexpr int FLASH_Q_TILE = 16;
 static constexpr int FLASH_THREADS = FLASH_Q_TILE * WARP_A;
 
-// Optimize DECODE_BLOCK for better occupancy on modern GPUs
-// Increased from 128 to 256 for better SM utilization on T4/A100/H100
-static constexpr int DECODE_BLOCK = 256;
+// Keep the conservative decode block until per-device benchmarks justify retuning it.
+static constexpr int DECODE_BLOCK = 128;
 static constexpr size_t DECODE_SHMEM_FLOATS = 40;
 
 static thread_local __half* g_attn_mir = nullptr;
@@ -835,23 +834,27 @@ __global__ void k_attn_decode_ring_fp16(const float* __restrict__ q, const u16* 
     const float* qh = q + size_t(h) * hd;
     float* s = scratch + size_t(h) * cur_len;
 
-    // Optimized FP16 decode for T4 Tensor Cores
-    // Uses half2 intrinsics for vectorized loads and fused multiply-add
+    // Vectorized FP16 K loads with FP32 Q and FP32 accumulation. This avoids
+    // rounding Q to FP16 (which changes attention scores) and does not claim
+    // Tensor Core execution: half2 is used only as a memory-load format.
     float local_max = -FLT_MAX;
     for (int j = threadIdx.x + j0; j < cur_len; j += blockDim.x) {
         size_t slot = decode_ring_slot(j, pinned_prefix, ring_start, ring_capacity);
         const __half* kh = reinterpret_cast<const __half*>(kc + (slot * size_t(KV) + kvh) * hd);
         float d = 0.0f;
-        // T4-optimized: process in 2-wide vectorization for half2 instructions
-        int c = 0;
-        for (; c + 1 < hd; c += 2) {
-            __half2 qh2 = __floats2half2_rn(qh[c], qh[c+1]);
-            __half2 kh2 = *reinterpret_cast<const __half2*>(kh + c);
-            __half2 prod_h2 = __hmul2(qh2, kh2);
-            float2 prod = __half22float2(prod_h2);
-            d += prod.x + prod.y;
+        if ((hd & 1) == 0) {
+            const __half2* kh2 = reinterpret_cast<const __half2*>(kh);
+            #pragma unroll 2
+            for (int c = 0; c < hd; c += 2) {
+                const float2 kf = __half22float2(kh2[c >> 1]);
+                d = fmaf(qh[c], kf.x, d);
+                d = fmaf(qh[c + 1], kf.y, d);
+            }
+        } else {
+            #pragma unroll 2
+            for (int c = 0; c < hd; ++c)
+                d = fmaf(qh[c], __half2float(kh[c]), d);
         }
-        if (c < hd) d += qh[c] * __half2float(kh[c]);
         d *= scale;
         s[j] = d;
         local_max = fmaxf(local_max, d);
