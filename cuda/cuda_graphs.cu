@@ -127,18 +127,6 @@ size_t CudaGraphRunner::node_count() const {
 // SM 90 (Hopper): FP64 tensor cores, FP4 tensor cores
 // SM 120 (Hopper B200/Superchip): Next-gen tensor core features
 
-namespace {
-bool is_sm120_or_newer() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    return prop.major > 9 || (prop.major == 9 && prop.minor >= 0 && 
-                                (strcmp(prop.name, "B200") == 0 || 
-                                 strstr(prop.name, "Superchip") != nullptr));
-}
-}
-
 void optimize_for_architecture() {
 #ifdef __CUDACC__
     int dev = 0;
@@ -196,15 +184,17 @@ bool validate_graph_memory(size_t bytes) {
     else if (prop.major == 8 && prop.minor == 0) {
         return bytes <= (4ULL * 1024 * 1024 * 1024);
     }
-    // SM90+: No hard limit (but check available device memory)
+    // SM120+: Keep a conservative graph-memory cap for newer devices.
+    // This branch must precede the SM90+ fallback because major >= 12
+    // also satisfies major >= 9.
+    else if (prop.major >= 12) {
+        return bytes <= (8ULL * 1024 * 1024 * 1024);
+    }
+    // SM90+: No fixed cap; do not exceed currently free device memory.
     else if (prop.major >= 9) {
         size_t free_mem = 0, total_mem = 0;
-        cudaMemGetInfo(&free_mem, &total_mem);
+        if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) return false;
         return bytes <= free_mem;
-    }
-    // SM120+: Future architectures may have different limits
-    else if (prop.major >= 12) {
-        return bytes <= (8ULL * 1024 * 1024 * 1024);  // 8GB conservative estimate
     }
 #endif
     // Default: 1GB limit for unknown architectures
