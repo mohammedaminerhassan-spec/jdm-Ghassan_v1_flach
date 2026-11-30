@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1842,51 +1843,33 @@ void Trainer::init_distributed() {
 }
 
 void Trainer::init_model_parallel() {
-    // Initialize ModelParallelContext from environment
+    // DP is implemented by DistributedContext. Tensor/pipeline parallel
+    // execution is deliberately rejected until real partitioning exists.
+    auto parse_parallel_size = [](const char* name) -> int {
+        const char* raw = std::getenv(name);
+        if (!raw || !*raw) return 1;
+        errno = 0;
+        char* end = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        GAI_CHECK(errno == 0 && end != raw && *end == '\\0' &&
+                  value >= 1 && value <= std::numeric_limits<int>::max(),
+                  std::string(name) + " must be a positive integer");
+        return static_cast<int>(value);
+    };
+
+    const int tp = parse_parallel_size("TENSOR_PARALLEL_SIZE");
+    const int pp = parse_parallel_size("PIPELINE_PARALLEL_SIZE");
+    GAI_CHECK(tp == 1,
+              "TENSOR_PARALLEL_SIZE>1 is not supported: weight sharding and TP collectives are not implemented");
+    GAI_CHECK(pp == 1,
+              "PIPELINE_PARALLEL_SIZE>1 is not supported: model-layer partitioning is not implemented");
+
+    const int world_size = dist_ ? std::max(1, dist_->world_size()) : 1;
     ModelParallelConfig mp_cfg;
-    
-    // Parse environment variables
-    const char* tp_env = std::getenv("TENSOR_PARALLEL_SIZE");
-    const char* pp_env = std::getenv("PIPELINE_PARALLEL_SIZE");
-    
-    mp_cfg.tensor_parallel_size = tp_env ? std::atoi(tp_env) : 1;
-    mp_cfg.pipeline_parallel_size = pp_env ? std::atoi(pp_env) : 1;
-    
-    // Get world size from distributed context or env
-    int world_size = 1;
-    if (dist_ && dist_->world_size() > 1) {
-        world_size = dist_->world_size();
-    } else {
-        const char* ws = std::getenv("WORLD_SIZE");
-        world_size = ws ? std::atoi(ws) : 1;
-    }
-    
-    mp_cfg.data_parallel_size = world_size / (mp_cfg.tensor_parallel_size * mp_cfg.pipeline_parallel_size);
-    if (mp_cfg.data_parallel_size < 1) mp_cfg.data_parallel_size = 1;
-    
-    // Verify configuration
-    int total = mp_cfg.tensor_parallel_size * mp_cfg.pipeline_parallel_size * mp_cfg.data_parallel_size;
-    GAI_CHECK(total <= (dist_ ? dist_->world_size() : world_size),
-              strfmt("TP * PP * DP (%d) exceeds world size (%d)", total, world_size));
-    
-    if (mp_cfg.tensor_parallel_enabled() || mp_cfg.pipeline_parallel_enabled()) {
-        log_info(strfmt("[model_parallel] TP=%d PP=%d DP=%d (world=%d)",
-                        mp_cfg.tensor_parallel_size, mp_cfg.pipeline_parallel_size,
-                        mp_cfg.data_parallel_size, world_size));
-
-        // Only true TP/PP requests initialize this context. DP is handled by
-        // DistributedContext; creating duplicate NCCL communicators here used
-        // to collide with its rendezvous file and duplicate collectives.
-        bool ok = model_parallel_context().init(mp_cfg);
-        GAI_CHECK(ok, "Failed to initialize model parallel context");
-
-        model_.set_tensor_parallel(model_parallel_context().info().tp_rank,
-                                   model_parallel_context().info().tp_size);
-        model_.set_pipeline_parallel(model_parallel_context().info().pp_rank,
-                                     model_parallel_context().info().pp_size);
-    } else {
-        log_info("[model_parallel] disabled (TP=1, PP=1; DDP uses DistributedContext)");
-    }
+    mp_cfg.tensor_parallel_size = 1;
+    mp_cfg.pipeline_parallel_size = 1;
+    mp_cfg.data_parallel_size = world_size;
+    log_info("[model_parallel] disabled (TP=1, PP=1; DDP uses DistributedContext)");
 }
 
 void Trainer::sync_gradients() {
