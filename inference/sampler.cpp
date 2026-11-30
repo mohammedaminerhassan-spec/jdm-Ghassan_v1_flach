@@ -243,13 +243,16 @@ i32 Sampler::sample_candidates(const float* vals, const i32* ids, int K) {
             }
         }
     }
+    bool any_finite = false;
     scratch_.clear();
     scratch_.reserve(static_cast<size_t>(K));
     for (int i = 0; i < K; ++i) {
         const float value = std::isnan(vals[i])
             ? -std::numeric_limits<float>::infinity() : vals[i];
+        any_finite = any_finite || std::isfinite(value);
         scratch_.emplace_back(value, ids[i]);
     }
+    if (!any_finite) return ids[0];
     std::sort(scratch_.begin(), scratch_.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
     return draw_from_scratch();
