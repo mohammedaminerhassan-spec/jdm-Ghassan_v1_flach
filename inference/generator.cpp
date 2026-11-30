@@ -1405,6 +1405,7 @@ std::string Generator::complete_multimodal(const std::string& prompt,
     if (after_prefill) after_prefill();
     std::vector<i32> gen = generate(cfg, on_token);
     std::string text = tok_.decode(gen, true);
+    strip_stop_marker_text(text, cfg.stop_strings, last_stop_string_hit_);
     return cfg.echo_prompt ? prompt + text : text;
 }
 
@@ -1472,7 +1473,9 @@ std::string Generator::chat_multimodal(const std::vector<Message>& msgs,
         reasoning.clear();
     }
     if (reasoning_out) *reasoning_out = tok_.decode(reasoning, true);
-    return tok_.decode(answer, true);
+    std::string answer_text = tok_.decode(answer, true);
+    strip_stop_marker_text(answer_text, cfg.stop_strings, last_stop_string_hit_);
+    return answer_text;
 }
 
 double Generator::score_tokens(const std::vector<i32>& tokens, const std::vector<u8>* mask,
