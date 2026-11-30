@@ -197,8 +197,28 @@ QuantizedTensor quantize(const Tensor& src_fp32, const QuantConfig& config) {
         float scale = 1.0f;
         float zero_point = 0.0f;
         if (maximum > minimum) {
-            scale = 255.0f / (maximum - minimum);
-            zero_point = std::clamp(-128.0f - minimum * scale, -128.0f, 127.0f);
+            // Use double for finite FP32 endpoints: max-min can overflow FP32.
+            const double range = static_cast<double>(maximum) -
+                                 static_cast<double>(minimum);
+            const double inverse_step = 255.0 / range;
+            scale = static_cast<float>(std::min(
+                inverse_step,
+                static_cast<double>(std::numeric_limits<float>::max())));
+            GAI_CHECK(std::isfinite(scale) && scale > 0.0f,
+                      "INT8 asymmetric quantization produced an invalid scale");
+            // This is a floating affine offset, not an int8 zero-point. It may
+            // lie outside [-128,127] for one-sided positive/negative ranges.
+            const double offset = -128.0 -
+                static_cast<double>(minimum) * static_cast<double>(scale);
+            zero_point = static_cast<float>(offset);
+            GAI_CHECK(std::isfinite(zero_point),
+                      "INT8 asymmetric quantization produced a non-finite offset");
+        } else if (minimum != 0.0f) {
+            // A constant tensor maps to q=0 and is represented by scale/zp.
+            // Keep scale=1 for small magnitudes to avoid inverse overflow.
+            const float magnitude = std::fabs(minimum);
+            scale = magnitude <= 1.0f ? 1.0f : 127.0f / magnitude;
+            zero_point = -minimum * scale;
         }
         result.scales.f32()[0] = scale;
         result.zero_points.f32()[0] = zero_point;
