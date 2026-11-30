@@ -20,6 +20,8 @@
 #include <sstream>
 #include <iostream>
 #include <cstdlib>
+#include <filesystem>
+#include <limits>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -50,11 +52,49 @@ bool has_shape(const Tensor& t, i64 n) {
     return t.defined() && t.numel() == n;
 }
 
+bool valid_vision_config(const VisionConfig& cfg) {
+    if (cfg.image_size <= 0 || cfg.image_size > 8192 ||
+        cfg.patch_size <= 0 || cfg.patch_size > cfg.image_size ||
+        cfg.image_size % cfg.patch_size != 0 ||
+        cfg.dim <= 0 || cfg.dim > 8192 ||
+        cfg.layers < 0 || cfg.layers > 64 ||
+        cfg.heads <= 0 || cfg.heads > 256 || cfg.dim % cfg.heads != 0 ||
+        cfg.mlp_ratio <= 0 || cfg.mlp_ratio > 64 ||
+        cfg.out_dim <= 0 || cfg.out_dim > 8192 ||
+        cfg.proj_hidden < 0 || cfg.proj_hidden > 16384 ||
+        cfg.channels != 3 ||
+        cfg.max_frames <= 0 || cfg.max_frames > 4096)
+        return false;
+
+    const u64 side = static_cast<u64>(cfg.image_size / cfg.patch_size);
+    const u64 patch_count = side * side;
+    const u64 dim = static_cast<u64>(cfg.dim);
+    const u64 hidden = dim * static_cast<u64>(cfg.mlp_ratio);
+    const u64 inter = static_cast<u64>(cfg.proj_hidden > 0 ? cfg.proj_hidden : cfg.out_dim);
+    if (patch_count == 0 || patch_count > 65536 ||
+        patch_count * dim > (1ull << 28) ||
+        patch_count * patch_count * static_cast<u64>(cfg.heads) > (1ull << 28) ||
+        3ull * dim * dim > (1ull << 28) ||
+        hidden * dim > (1ull << 28) ||
+        inter * dim > (1ull << 28) ||
+        static_cast<u64>(cfg.out_dim) * inter > (1ull << 28))
+        return false;
+    if (cfg.spatial_pool && (side % 2u) != 0u) return false;
+    return true;
+}
+
 }
 
 VisionWorkspace::VisionWorkspace(size_t capacity_bytes) {
-    capacity_ = capacity_bytes / sizeof(float);
-    buffer_ = static_cast<float*>(gai_aligned_alloc(64, capacity_ * sizeof(float)));
+    constexpr size_t kAlignment = 64;
+    if (capacity_bytes == 0) return;
+    if (capacity_bytes > (std::numeric_limits<size_t>::max)() - (kAlignment - 1))
+        return;
+    const size_t rounded_bytes =
+        (capacity_bytes + (kAlignment - 1)) & ~(kAlignment - 1);
+    capacity_ = rounded_bytes / sizeof(float);
+    buffer_ = static_cast<float*>(gai_aligned_alloc(kAlignment, rounded_bytes));
+    if (!buffer_) capacity_ = 0;
     offset_ = 0;
 }
 
@@ -70,15 +110,25 @@ VisionWorkspace::~VisionWorkspace() {
 }
 
 float* VisionWorkspace::alloc(size_t num_floats) {
-    const size_t aligned_floats = (num_floats + 15) & ~15;
-    if (offset_ + aligned_floats > capacity_) {
-        float* p = static_cast<float*>(gai_aligned_alloc(64, num_floats * sizeof(float)));
-        if (p) overflow_.push_back(p);
-        return p;
+    if (num_floats == 0 ||
+        num_floats > (std::numeric_limits<size_t>::max)() / sizeof(float) ||
+        num_floats > (std::numeric_limits<size_t>::max)() - 15)
+        return nullptr;
+
+    const size_t aligned_floats = (num_floats + 15) & ~static_cast<size_t>(15);
+    if (buffer_ && offset_ <= capacity_ &&
+        aligned_floats <= capacity_ - offset_) {
+        float* ptr = buffer_ + offset_;
+        offset_ += aligned_floats;
+        return ptr;
     }
-    float* ptr = buffer_ + offset_;
-    offset_ += aligned_floats;
-    return ptr;
+
+    const size_t bytes = num_floats * sizeof(float);
+    if (bytes > (std::numeric_limits<size_t>::max)() - 63) return nullptr;
+    const size_t aligned_bytes = (bytes + 63) & ~static_cast<size_t>(63);
+    float* p = static_cast<float*>(gai_aligned_alloc(64, aligned_bytes));
+    if (p) overflow_.push_back(p);
+    return p;
 }
 
 std::vector<std::string> VisionTower::weight_names(const VisionConfig& cfg) {
@@ -114,7 +164,7 @@ std::vector<std::string> VisionTower::weight_names(const VisionConfig& cfg) {
 
 VisionTower::VisionTower(VisionConfig cfg, const std::map<std::string, Tensor>& weights, Device dev)
     : cfg_(cfg), dev_(Device::CPU), workspace_(64ULL << 20) {
-    (void)dev;
+    if (!valid_vision_config(cfg_)) return;
 
     auto get = [&](const std::string& n, Tensor* dst) {
         auto it = weights.find(n);
@@ -178,6 +228,10 @@ VisionTower::VisionTower(VisionConfig cfg, const std::map<std::string, Tensor>& 
     if (!has_shape(patch_embed_, D * cfg_.patch_dim())) return;
     if (!has_shape(pos_embed_, P * D)) return;
     if (!has_shape(post_ln_, D)) return;
+    if (post_ln_b_.defined() && !has_shape(post_ln_b_, D)) return;
+    if (time_embed_.defined() &&
+        !has_shape(time_embed_, static_cast<i64>(cfg_.max_frames) * D))
+        return;
     if (!has_shape(proj_w_, inter * D)) return;
     if (!has_shape(proj_bias_, inter)) return;
 
@@ -246,6 +300,8 @@ void VisionTower::apply_spatial_pooling(const float* in_patches, float* out_pool
 }
 
 void VisionTower::encode_patches_tensor(const float* pixels, Tensor& out) const {
+    GAI_CHECK(valid_ && pixels != nullptr,
+              "VisionTower::encode_patches_tensor requires a valid model and non-null pixels");
     const int P      = cfg_.n_patches();
     const int D      = cfg_.dim;
     const int pd     = cfg_.patch_dim();
@@ -331,8 +387,13 @@ void VisionTower::encode_pooled_features(const float* pixels, Tensor& out_pooled
 }
 
 void VisionTower::encode_video_pooled_features(const std::vector<const float*>& frames_chw, Tensor& out_pooled) const {
+    out_pooled = Tensor();
+    if (frames_chw.empty()) return;
+    GAI_CHECK(valid_ && frames_chw.size() <= static_cast<size_t>(cfg_.max_frames),
+              "VisionTower::encode_video_pooled_features received invalid frame count");
+    for (const float* frame : frames_chw)
+        GAI_CHECK(frame != nullptr, "VisionTower::encode_video_pooled_features received a null frame");
     const int F = static_cast<int>(frames_chw.size());
-    if (F <= 0) return;
     const int P_out = cfg_.pooled_patches();
     const int P_all = cfg_.n_patches();
     const int D     = cfg_.dim;
@@ -353,6 +414,9 @@ void VisionTower::encode_video_pooled_features(const std::vector<const float*>& 
 }
 
 void VisionTower::encode_tensor(const float* pixels, Tensor& out) const {
+    out = Tensor();
+    GAI_CHECK(valid_ && pixels != nullptr,
+              "VisionTower::encode_tensor requires a valid model and non-null pixels");
     Tensor pooled;
     encode_pooled_features(pixels, pooled);
     const int P_out = cfg_.pooled_patches();
@@ -362,8 +426,17 @@ void VisionTower::encode_tensor(const float* pixels, Tensor& out) const {
 }
 
 void VisionTower::encode_video_tensor(const std::vector<const float*>& frames_chw, Tensor& out) const {
+    out = Tensor();
+    if (frames_chw.empty()) return;
+    GAI_CHECK(valid_ && frames_chw.size() <= static_cast<size_t>(cfg_.max_frames),
+              "VisionTower::encode_video_tensor received invalid frame count");
+    const u64 total_tokens64 =
+        static_cast<u64>(frames_chw.size()) * static_cast<u64>(cfg_.pooled_patches());
+    GAI_CHECK(total_tokens64 > 0 && total_tokens64 <= static_cast<u64>(std::numeric_limits<int>::max()),
+              "VisionTower::encode_video_tensor token count exceeds INT_MAX");
     const int F = static_cast<int>(frames_chw.size());
-    if (F <= 0) return;
+    for (const float* frame : frames_chw)
+        GAI_CHECK(frame != nullptr, "VisionTower::encode_video_tensor received a null frame");
     Tensor pooled;
     encode_video_pooled_features(frames_chw, pooled);
     const int total_tokens = F * cfg_.pooled_patches();
@@ -381,8 +454,9 @@ void VisionTower::encode(const float* pixels, std::vector<float>& out) const {
 }
 
 void VisionTower::encode_video(const std::vector<const float*>& frames_chw, std::vector<float>& out) const {
+    out.clear();
+    if (frames_chw.empty()) return;
     const int F = static_cast<int>(frames_chw.size());
-    if (F <= 0) return;
     Tensor out_t;
     encode_video_tensor(frames_chw, out_t);
     const size_t n = static_cast<size_t>(out_t.numel());
@@ -391,6 +465,8 @@ void VisionTower::encode_video(const std::vector<const float*>& frames_chw, std:
 }
 
 bool VisionTower::encode_image_file(const std::string& path, std::vector<float>& out) const {
+    out.clear();
+    if (!valid_) return false;
     ImageBuffer img = load_image_any(path, cfg_.image_size, cfg_.image_size);
     if (!img.valid) return false;
     encode(img.chw_data.data(), out);
@@ -398,6 +474,8 @@ bool VisionTower::encode_image_file(const std::string& path, std::vector<float>&
 }
 
 bool VisionTower::encode_video_file(const std::string& path, int max_frames, std::vector<float>& out) const {
+    out.clear();
+    if (!valid_ || max_frames <= 0 || max_frames > cfg_.max_frames) return false;
     VideoBuffer vid = load_video_any(path, max_frames, cfg_.image_size, cfg_.image_size);
     if (!vid.valid || vid.frames.empty()) return false;
     std::vector<const float*> ptrs;
@@ -603,44 +681,93 @@ void VisionTower::projector_adamw_step(ProjectorGradients& grads, ProjectorAdamW
 }
 
 bool VisionTower::save_projector_checkpoint(const std::string& path) const {
-    std::ofstream f(path, std::ios::binary);
-    if (!f.good()) return false;
+    if (!valid_ || path.empty()) return false;
+    const std::filesystem::path target(path);
+    const std::filesystem::path temporary = target.string() + ".tmp";
+    std::error_code ec;
+    std::filesystem::remove(temporary, ec);
 
-    auto write_tensor = [&](const Tensor& t) {
+    std::ofstream f(temporary, std::ios::binary | std::ios::trunc);
+    if (!f.good()) return false;
+    auto write_tensor = [&](const Tensor& t) -> bool {
+        if (!t.defined() || t.dtype() != DType::F32) return false;
         Tensor cpu_t = (t.device() == Device::CPU) ? t : t.to(Device::CPU);
         const i64 n = cpu_t.numel();
+        if (n <= 0 || static_cast<u64>(n) >
+            static_cast<u64>((std::numeric_limits<std::streamsize>::max)()) / sizeof(float))
+            return false;
         f.write(reinterpret_cast<const char*>(&n), sizeof(n));
-        f.write(reinterpret_cast<const char*>(cpu_t.f32()), static_cast<std::streamsize>(n * sizeof(float)));
+        f.write(reinterpret_cast<const char*>(cpu_t.f32()),
+                static_cast<std::streamsize>(n * sizeof(float)));
+        return f.good();
     };
 
-    write_tensor(proj_w_);
-    write_tensor(proj_bias_);
-    if (cfg_.proj_hidden > 0) {
-        write_tensor(proj2_w_);
-        write_tensor(proj2_bias_);
+    bool ok = write_tensor(proj_w_) && write_tensor(proj_bias_);
+    if (ok && cfg_.proj_hidden > 0)
+        ok = write_tensor(proj2_w_) && write_tensor(proj2_bias_);
+    f.flush();
+    ok = ok && f.good();
+    f.close();
+    ok = ok && !f.fail();
+    if (!ok) {
+        std::filesystem::remove(temporary, ec);
+        return false;
+    }
+
+    std::filesystem::rename(temporary, target, ec);
+    if (ec) {
+        // Windows does not replace an existing target with rename().
+        std::error_code remove_ec;
+        std::filesystem::remove(target, remove_ec);
+        ec.clear();
+        std::filesystem::rename(temporary, target, ec);
+    }
+    if (ec) {
+        std::filesystem::remove(temporary, ec);
+        return false;
     }
     return true;
 }
 
 bool VisionTower::load_projector_checkpoint(const std::string& path) {
+    if (!valid_ || path.empty()) return false;
     std::ifstream f(path, std::ios::binary);
     if (!f.good()) return false;
 
-    auto read_tensor = [&](Tensor& t) -> bool {
+    auto read_tensor = [&](const Tensor& expected, Tensor& cpu_out) -> bool {
+        if (!expected.defined() || expected.dtype() != DType::F32) return false;
         i64 n = 0;
-        f.read(reinterpret_cast<char*>(&n), sizeof(n));
-        if (n != t.numel()) return false;
-        Tensor cpu_t = Tensor::empty(t.shape(), DType::F32, Device::CPU);
-        f.read(reinterpret_cast<char*>(cpu_t.f32()), static_cast<std::streamsize>(n * sizeof(float)));
-        t = (dev_ == Device::CPU) ? cpu_t : cpu_t.to(dev_);
+        if (!f.read(reinterpret_cast<char*>(&n), sizeof(n)) ||
+            n != expected.numel() || n <= 0 ||
+            static_cast<u64>(n) >
+                static_cast<u64>((std::numeric_limits<std::streamsize>::max)()) / sizeof(float))
+            return false;
+        cpu_out = Tensor::empty(expected.shape(), DType::F32, Device::CPU);
+        if (!f.read(reinterpret_cast<char*>(cpu_out.f32()),
+                    static_cast<std::streamsize>(n * sizeof(float))))
+            return false;
+        const float* values = cpu_out.f32();
+        for (i64 i = 0; i < n; ++i)
+            if (!std::isfinite(values[i])) return false;
         return true;
     };
 
-    if (!read_tensor(proj_w_)) return false;
-    if (!read_tensor(proj_bias_)) return false;
+    Tensor cpu_w1, cpu_b1, cpu_w2, cpu_b2;
+    if (!read_tensor(proj_w_, cpu_w1) || !read_tensor(proj_bias_, cpu_b1))
+        return false;
+    if (cfg_.proj_hidden > 0 &&
+        (!read_tensor(proj2_w_, cpu_w2) || !read_tensor(proj2_bias_, cpu_b2)))
+        return false;
+
+    char trailing = 0;
+    if (f.read(&trailing, 1)) return false;
+    if (!f.eof()) return false;
+
+    proj_w_ = dev_ == Device::CPU ? std::move(cpu_w1) : cpu_w1.to(dev_);
+    proj_bias_ = dev_ == Device::CPU ? std::move(cpu_b1) : cpu_b1.to(dev_);
     if (cfg_.proj_hidden > 0) {
-        if (!read_tensor(proj2_w_)) return false;
-        if (!read_tensor(proj2_bias_)) return false;
+        proj2_w_ = dev_ == Device::CPU ? std::move(cpu_w2) : cpu_w2.to(dev_);
+        proj2_bias_ = dev_ == Device::CPU ? std::move(cpu_b2) : cpu_b2.to(dev_);
     }
     return true;
 }
@@ -650,25 +777,26 @@ std::unique_ptr<VisionTower> load_vision_from_gguf(const std::string& path, Devi
     if (!r.open(path)) return nullptr;
 
     VisionConfig cfg;
-    cfg.image_size  = static_cast<int>(r.get_int("vision.image_size",  cfg.image_size));
-    cfg.patch_size  = static_cast<int>(r.get_int("vision.patch_size",  cfg.patch_size));
-    cfg.dim         = static_cast<int>(r.get_int("vision.hidden_size",  cfg.dim));
-    cfg.layers      = static_cast<int>(r.get_int("vision.num_hidden_layers", cfg.layers));
-    cfg.heads       = static_cast<int>(r.get_int("vision.num_attention_heads", cfg.heads));
-    cfg.mlp_ratio   = static_cast<int>(r.get_int("vision.mlp_ratio",   cfg.mlp_ratio));
-    cfg.out_dim     = static_cast<int>(r.get_int("vision.projection_dim", cfg.out_dim));
-    cfg.proj_hidden = static_cast<int>(r.get_int("vision.proj_hidden",  cfg.proj_hidden));
-    cfg.channels    = static_cast<int>(r.get_int("vision.num_channels", cfg.channels));
-    cfg.max_frames  = static_cast<int>(r.get_int("vision.max_frames",   cfg.max_frames));
-
-    if (cfg.image_size <= 0 || cfg.patch_size <= 0 ||
-        cfg.image_size % cfg.patch_size != 0 ||
-        cfg.dim <= 0 || cfg.heads <= 0 || cfg.dim % cfg.heads != 0 ||
-        cfg.layers < 0 || cfg.layers > 64 ||
-        cfg.channels <= 0 || cfg.mlp_ratio <= 0 || cfg.max_frames <= 0 ||
-        cfg.out_dim <= 0) {
+    auto read_int = [&](const char* key, int fallback, int& out) -> bool {
+        const i64 value = r.get_int(key, fallback);
+        if (value < std::numeric_limits<int>::min() ||
+            value > std::numeric_limits<int>::max())
+            return false;
+        out = static_cast<int>(value);
+        return true;
+    };
+    if (!read_int("vision.image_size", cfg.image_size, cfg.image_size) ||
+        !read_int("vision.patch_size", cfg.patch_size, cfg.patch_size) ||
+        !read_int("vision.hidden_size", cfg.dim, cfg.dim) ||
+        !read_int("vision.num_hidden_layers", cfg.layers, cfg.layers) ||
+        !read_int("vision.num_attention_heads", cfg.heads, cfg.heads) ||
+        !read_int("vision.mlp_ratio", cfg.mlp_ratio, cfg.mlp_ratio) ||
+        !read_int("vision.projection_dim", cfg.out_dim, cfg.out_dim) ||
+        !read_int("vision.proj_hidden", cfg.proj_hidden, cfg.proj_hidden) ||
+        !read_int("vision.num_channels", cfg.channels, cfg.channels) ||
+        !read_int("vision.max_frames", cfg.max_frames, cfg.max_frames) ||
+        !valid_vision_config(cfg))
         return nullptr;
-    }
 
     std::map<std::string, Tensor> weights;
     const auto needed = VisionTower::weight_names(cfg);
