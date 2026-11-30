@@ -178,6 +178,14 @@ void add_inplace(float* a, const float* b, i64 n) {
     for (i64 i = 0; i < n; ++i) a[i] += b[i];
 }
 
+void muon_ns_update(float* x, const float* y, float alpha, float beta, i64 n) {
+#ifdef GAI_OPENMP
+    #pragma omp parallel for if(n > 8192) schedule(static)
+#endif
+    for (i64 i = 0; i < n; ++i)
+        x[i] = alpha * x[i] + beta * y[i];
+}
+
 void add_bias(const float* b, float* y, i64 rows, int cols) {
     if (!b || rows <= 0 || cols <= 0) return;
 #ifdef GAI_OPENMP
