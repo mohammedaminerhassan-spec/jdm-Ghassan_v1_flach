@@ -1864,11 +1864,6 @@ void Trainer::init_model_parallel() {
     GAI_CHECK(pp == 1,
               "PIPELINE_PARALLEL_SIZE>1 is not supported: model-layer partitioning is not implemented");
 
-    const int world_size = dist_ ? std::max(1, dist_->world_size()) : 1;
-    ModelParallelConfig mp_cfg;
-    mp_cfg.tensor_parallel_size = 1;
-    mp_cfg.pipeline_parallel_size = 1;
-    mp_cfg.data_parallel_size = world_size;
     log_info("[model_parallel] disabled (TP=1, PP=1; DDP uses DistributedContext)");
 }
 
