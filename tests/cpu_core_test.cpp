@@ -1,10 +1,13 @@
 #include "core/tensor.h"
 #include "quantization/quantize.h"
 #include "quantization/quant_train.h"
+#include "projector/image_video_loader.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 
 namespace {
@@ -98,6 +101,75 @@ int main() {
     require(rmse(odd.f32(), int4_back.f32(), odd.numel()) < 0.12,
             "INT4 symmetric round-trip error exceeded tolerance");
 
-    std::puts("cpu_core_test: Q4/Q8/FP8/INT8/INT4 round-trips passed");
+    // P5/P6 are binary Netpbm formats; cover grayscale, RGB and 16-bit samples.
+    const std::filesystem::path ppm_dir =
+        std::filesystem::temp_directory_path() / "ghassan_ppm_regression";
+    std::error_code fs_ec;
+    std::filesystem::create_directories(ppm_dir, fs_ec);
+    require(!fs_ec, "could not create PPM test directory");
+
+    const auto p6_path = ppm_dir / "rgb8.ppm";
+    {
+        std::ofstream out(p6_path, std::ios::binary | std::ios::trunc);
+        const unsigned char bytes[] = {'P','6','\n','1',' ','1','\n','2','5','5','\n',255,0,0};
+        out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+        require(out.good(), "could not write P6 RGB test image");
+    }
+    float rgb[3] = {-1.0f, -1.0f, -1.0f};
+    require(load_ppm_raw(p6_path.string(), rgb, 3, 1, 1),
+            "P6 RGB image failed to decode");
+    require(std::fabs(rgb[0] - 1.0f) < 1e-6f &&
+            std::fabs(rgb[1]) < 1e-6f && std::fabs(rgb[2]) < 1e-6f,
+            "P6 RGB planar channel conversion is wrong");
+    float gray_from_rgb = 0.0f;
+    require(load_ppm_raw(p6_path.string(), &gray_from_rgb, 1, 1, 1),
+            "P6 to grayscale conversion failed");
+    require(std::fabs(gray_from_rgb - 0.299f) < 1e-4f,
+            "P6 luminance conversion is wrong");
+
+    const auto p5_path = ppm_dir / "gray8.pgm";
+    {
+        std::ofstream out(p5_path, std::ios::binary | std::ios::trunc);
+        const unsigned char bytes[] = {'P','5','\n','1',' ','1','\n','2','5','5','\n',128};
+        out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+        require(out.good(), "could not write P5 grayscale test image");
+    }
+    float replicated[3] = {};
+    require(load_ppm_raw(p5_path.string(), replicated, 3, 1, 1),
+            "P5 grayscale image failed to decode");
+    require(std::fabs(replicated[0] - 128.0f / 255.0f) < 1e-6f &&
+            std::fabs(replicated[1] - replicated[0]) < 1e-6f &&
+            std::fabs(replicated[2] - replicated[0]) < 1e-6f,
+            "P5 grayscale replication into RGB is wrong");
+
+    const auto p6_16_path = ppm_dir / "rgb16.ppm";
+    {
+        std::ofstream out(p6_16_path, std::ios::binary | std::ios::trunc);
+        const unsigned char bytes[] = {
+            'P','6','\n','1',' ','1','\n','1','0','2','3','\n',
+            0x03,0xFF, 0x02,0x00, 0x00,0x01
+        };
+        out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+        require(out.good(), "could not write P6 16-bit test image");
+    }
+    float rgb16[3] = {};
+    require(load_ppm_raw(p6_16_path.string(), rgb16, 3, 1, 1),
+            "P6 16-bit RGB image failed to decode");
+    require(std::fabs(rgb16[0] - 1.0f) < 1e-6f &&
+            std::fabs(rgb16[1] - 512.0f / 1023.0f) < 1e-6f &&
+            std::fabs(rgb16[2] - 1.0f / 1023.0f) < 1e-6f,
+            "P6 16-bit big-endian sample decoding is wrong");
+
+    const auto short_path = ppm_dir / "short.pgm";
+    {
+        std::ofstream out(short_path, std::ios::binary | std::ios::trunc);
+        const unsigned char bytes[] = {'P','5','\n','1',' ','1','\n','2','5','5','\n'};
+        out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+    }
+    require(!load_ppm_raw(short_path.string(), replicated, 3, 1, 1),
+            "truncated P5 raster should be rejected");
+    std::filesystem::remove_all(ppm_dir, fs_ec);
+
+    std::puts("cpu_core_test: quantization and P5/P6 image decoding passed");
     return 0;
 }
