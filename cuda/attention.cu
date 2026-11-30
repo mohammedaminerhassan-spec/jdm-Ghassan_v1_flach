@@ -439,71 +439,148 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
     }
 }
 
-// dV is computed before this kernel runs. Recompute dP row-wise and
-// overwrite P with dS, removing the second [B,H,T,T] FP32 workspace.
-__global__ void k_attn_ds_inplace(float* __restrict__ probabilities,
-                                  const float* __restrict__ v,
-                                  const float* __restrict__ dout,
-                                  int T, int H, int KV, int hd, float scale) {
-    const int t = blockIdx.x;
-    const int h = blockIdx.y;
-    const int b = blockIdx.z;
-    if (t >= T) return;
+// Recompute FlashAttention backward without storing a [B,H,T,T] matrix.
+// One warp owns one query row. It first computes the stable softmax normalizer,
+// then recomputes probabilities while accumulating dQ/dK/dV.
+__device__ __forceinline__ float attn_warp_sum(float value) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    return __shfl_sync(0xffffffffu, value, 0);
+}
+
+__global__ void k_attn_backward_recompute(
+        const float* __restrict__ q,
+        const float* __restrict__ k,
+        const float* __restrict__ v,
+        const float* __restrict__ attn_out,
+        const float* __restrict__ dout,
+        float* __restrict__ dq,
+        float* __restrict__ dk,
+        float* __restrict__ dv,
+        const i32* __restrict__ segment_ids,
+        int T, int H, int KV, int hd, float scale, int window) {
+    const int tq = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (tq >= T) return;
 
     const int group = H / KV;
     const int kvh = h / group;
-    float* row = probabilities + ((static_cast<size_t>(b) * H + h) * T + t) * T;
-    const float* go = dout + ((static_cast<size_t>(b) * T + t) * H + h) * hd;
-    __shared__ float reduce[256];
+    const size_t q_row =
+        ((static_cast<size_t>(b) * T + tq) * H + h) * hd;
+    const size_t kv_base = static_cast<size_t>(b) * T * KV * hd;
+    const float* q_ptr = q + q_row;
+    const float* out_ptr = attn_out + q_row;
+    const float* go_ptr = dout + q_row;
+    float* dq_ptr = dq + q_row;
 
-    float local_dot = 0.0f;
-    for (int j = threadIdx.x; j < T; j += blockDim.x) {
-        const float p = row[j];
-        if (p == 0.0f) continue;
-        const float* vj = v + ((static_cast<size_t>(b) * T + j) * KV + kvh) * hd;
-        float dp = 0.0f;
-        for (int d = 0; d < hd; ++d) dp = fmaf(go[d], vj[d], dp);
-        local_dot = fmaf(p, dp, local_dot);
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float gov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float dq_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * 32;
+        if (d < hd) {
+            qv[i] = q_ptr[d];
+            gov[i] = go_ptr[d];
+            ov[i] = out_ptr[d];
+        }
     }
 
-    reduce[threadIdx.x] = local_dot;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            reduce[threadIdx.x] += reduce[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float row_dot = reduce[0];
+    const int j0 = (window > 0) ? max(0, tq - window + 1) : 0;
+    const i32 seg_t = segment_ids
+        ? segment_ids[static_cast<size_t>(b) * T + tq] : 0;
 
-    for (int j = threadIdx.x; j < T; j += blockDim.x) {
-        const float p = row[j];
-        if (p == 0.0f) {
-            row[j] = 0.0f;
+    // Pass 1: stable log-sum-exp for this query row.
+    float row_max = -CUDART_INF_F;
+    float row_sum = 0.0f;
+    for (int j = j0; j <= tq; ++j) {
+        if (segment_ids && seg_t >= 0 &&
+            segment_ids[static_cast<size_t>(b) * T + j] != seg_t)
             continue;
-        }
-        const float* vj = v + ((static_cast<size_t>(b) * T + j) * KV + kvh) * hd;
-        float dp = 0.0f;
-        for (int d = 0; d < hd; ++d) dp = fmaf(go[d], vj[d], dp);
-        row[j] = p * (dp - row_dot) * scale;
-    }
-}
 
-__global__ void k_attn_group_reduce(const float* __restrict__ big, float* __restrict__ small,
-                                    int T, int H, int KV, int hd) {
-    const int j = blockIdx.x;
-    const int kvh = blockIdx.y;
-    const int b = blockIdx.z;
-    if (j >= T) return;
-    const int group = H / KV;
-    const int lane = threadIdx.x;
-    float* srow = small + ((size_t(b) * T + j) * KV + kvh) * hd;
-    for (int c = lane; c < hd; c += blockDim.x) {
-        float a = 0.0f;
-        for (int h = 0; h < group; ++h) {
-            const int gh = kvh * group + h;
-            a += big[((size_t(b) * H + gh) * T + j) * hd + c];
+        const float* kj = k + kv_base +
+            (static_cast<size_t>(j) * KV + kvh) * hd;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            if (d < hd) dot = fmaf(qv[i], kj[d], dot);
         }
-        srow[c] += a;
+        const float score = attn_warp_sum(dot) * scale;
+
+        if (lane == 0) {
+            const float next_max = fmaxf(row_max, score);
+            const float alpha = (row_sum > 0.0f)
+                ? __expf(row_max - next_max) : 0.0f;
+            const float beta = __expf(score - next_max);
+            row_sum = row_sum * alpha + beta;
+            row_max = next_max;
+        }
+        row_max = __shfl_sync(0xffffffffu, row_max, 0);
+        row_sum = __shfl_sync(0xffffffffu, row_sum, 0);
+    }
+
+    if (!(row_sum > 0.0f) || !isfinite(row_sum) || !isfinite(row_max)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            if (d < hd) dq_ptr[d] = 0.0f;
+        }
+        return;
+    }
+    const float log_sum = row_max + logf(row_sum);
+    const float delta = attn_warp_sum(
+        gov[0] * ov[0] + gov[1] * ov[1] +
+        gov[2] * ov[2] + gov[3] * ov[3]);
+
+    // Pass 2: recompute each probability and immediately accumulate gradients.
+    for (int j = j0; j <= tq; ++j) {
+        if (segment_ids && seg_t >= 0 &&
+            segment_ids[static_cast<size_t>(b) * T + j] != seg_t)
+            continue;
+
+        const size_t kv_row =
+            kv_base + (static_cast<size_t>(j) * KV + kvh) * hd;
+        const float* kj = k + kv_row;
+        const float* vj = v + kv_row;
+
+        float qk_dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            if (d < hd) qk_dot = fmaf(qv[i], kj[d], qk_dot);
+        }
+        const float score = attn_warp_sum(qk_dot) * scale;
+        const float probability = __expf(score - log_sum);
+
+        float dp_dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            if (d < hd) dp_dot = fmaf(gov[i], vj[d], dp_dot);
+        }
+        const float dp = attn_warp_sum(dp_dot);
+        const float ds = probability * (dp - delta) * scale;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * 32;
+            if (d < hd) {
+                dq_acc[i] = fmaf(ds, kj[d], dq_acc[i]);
+                atomicAdd(dk + kv_row + d, ds * qv[i]);
+                atomicAdd(dv + kv_row + d, probability * gov[i]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * 32;
+        if (d < hd) dq_ptr[d] = dq_acc[i];
     }
 }
 
@@ -664,109 +741,35 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
     }
 }
 void attention_backward_ex(const float* q, const float* k, const float* v,
-                           float* probs, const float* dout,
+                           const float* attn_out, const float* dout,
                            float* dq, float* dk, float* dv,
-                           int B, int T, int H, int KV, int hd, float scale, int window) {
+                           int B, int T, int H, int KV, int hd, float scale, int window,
+                           const i32* segment_ids) {
     if (B <= 0 || T <= 0) return;
-    GAI_CHECK(H > 0 && KV > 0 && hd > 0 && H <= 65535 && B <= 65535,
-              "cuda attention_bwd_ex: invalid geometry or grid dimensions out of range");
-    GAI_CHECK(hd <= MAX_HD, "cuda attention_bwd_ex: head_dim too large");
-    GAI_CHECK(H % KV == 0, "cuda attention_bwd_ex: H must be a multiple of KV");
+    GAI_CHECK(q && k && v && attn_out && dout && dq && dk && dv,
+              "cuda attention_bwd_ex: null tensor");
+    GAI_CHECK(H > 0 && KV > 0 && hd > 0 && H % KV == 0,
+              "cuda attention_bwd_ex: invalid attention geometry");
+    GAI_CHECK(hd <= MAX_HD,
+              "cuda attention_bwd_ex: head_dim too large");
+    GAI_CHECK(window >= 0 && std::isfinite(scale),
+              "cuda attention_bwd_ex: invalid window or scale");
+    GAI_CHECK(T <= 65535 && H <= 65535 && B <= 65535,
+              "cuda attention_bwd_ex: grid dimensions out of range");
     GAI_CHECK(static_cast<size_t>(B) * H <= static_cast<size_t>(INT_MAX),
               "cuda attention_bwd_ex: B*H exceeds INT_MAX");
-    GAI_CHECK(probs != nullptr, "cuda attention_bwd_ex requires mutable probability scratch");
-    (void)window; // causal/window/segment masks are already encoded as zeros in P.
 
-    const int group = H / KV;
-    const int BH = B * H;
-    // P is converted in-place to dS after dV has consumed the probabilities.
-    // No second [B,H,T,T] FP32 gradient matrix is allocated.
-    attn_pool_ensure(0, static_cast<size_t>(2) * BH * T * hd, 0);
-    float* dE = g_attn_exp;
-
-    // dV = P^T @ dO; execute before P is overwritten by dS.
-    {
-        thread_local std::vector<const float*> Ap, Bp;
-        thread_local std::vector<float*> Cv;
-        Ap.resize(static_cast<size_t>(BH));
-        Bp.resize(static_cast<size_t>(BH));
-        Cv.resize(static_cast<size_t>(BH));
-        for (int b = 0; b < B; ++b) {
-            for (int h = 0; h < H; ++h) {
-                const int i = b * H + h;
-                Ap[i] = probs + static_cast<size_t>(i) * T * T;
-                Bp[i] = dout + ((static_cast<size_t>(b) * T * H + h) * hd);
-                Cv[i] = dE + static_cast<size_t>(BH) * T * hd +
-                        static_cast<size_t>(i) * T * hd;
-            }
-        }
-        attn_sbgemm(true, false, T, hd, T, 1.0f,
-                    Ap.data(), T, probs, static_cast<size_t>(BH) * T * T,
-                    Bp.data(), H * hd, dout, static_cast<size_t>(B) * T * H * hd,
-                    0.0f, Cv.data(), hd, BH,
-                    true);
-    }
-
-    // dS = P * (dO·V - sum(P*(dO·V))) * scale, overwriting P.
-    {
-        dim3 grid(T, H, B);
-        k_attn_ds_inplace<<<grid, 256>>>(probs, v, dout, T, H, KV, hd, scale);
-        CU_CHECK2(cudaGetLastError());
-    }
-
-    // dQ = dS @ K.
-    {
-        thread_local std::vector<const float*> As, Bs;
-        thread_local std::vector<float*> Cq;
-        As.resize(static_cast<size_t>(BH));
-        Bs.resize(static_cast<size_t>(BH));
-        Cq.resize(static_cast<size_t>(BH));
-        for (int b = 0; b < B; ++b) {
-            for (int h = 0; h < H; ++h) {
-                const int i = b * H + h;
-                const int kvh = h / group;
-                As[i] = probs + static_cast<size_t>(i) * T * T;
-                Bs[i] = k + ((static_cast<size_t>(b) * T * KV + kvh) * hd);
-                Cq[i] = dq + ((static_cast<size_t>(b) * T * H + h) * hd);
-            }
-        }
-        attn_sbgemm(false, false, T, hd, T, 1.0f,
-                    As.data(), T, probs, static_cast<size_t>(BH) * T * T,
-                    Bs.data(), KV * hd, k, static_cast<size_t>(B) * T * KV * hd,
-                    0.0f, Cq.data(), H * hd, BH,
-                    true);
-    }
-
-    // dK = dS^T @ Q, then reduce partial contributions across query heads.
-    {
-        thread_local std::vector<const float*> As, Bs;
-        thread_local std::vector<float*> Ck;
-        As.resize(static_cast<size_t>(BH));
-        Bs.resize(static_cast<size_t>(BH));
-        Ck.resize(static_cast<size_t>(BH));
-        for (int b = 0; b < B; ++b) {
-            for (int h = 0; h < H; ++h) {
-                const int i = b * H + h;
-                As[i] = probs + static_cast<size_t>(i) * T * T;
-                Bs[i] = q + ((static_cast<size_t>(b) * T * H + h) * hd);
-                Ck[i] = dE + static_cast<size_t>(i) * T * hd;
-            }
-        }
-        attn_sbgemm(true, false, T, hd, T, 1.0f,
-                    As.data(), T, probs, static_cast<size_t>(BH) * T * T,
-                    Bs.data(), H * hd, q, static_cast<size_t>(B) * T * H * hd,
-                    0.0f, Ck.data(), hd, BH,
-                    true);
-    }
-    {
-        dim3 grid(T, KV, B);
-        k_attn_group_reduce<<<grid, 256>>>(dE, dk, T, H, KV, hd);
-        CU_CHECK2(cudaGetLastError());
-        k_attn_group_reduce<<<grid, 256>>>(
-            dE + static_cast<size_t>(BH) * T * hd, dv, T, H, KV, hd);
-        CU_CHECK2(cudaGetLastError());
-    }
+    // dQ/dK/dV are zeroed by Model before this launch. Atomic additions handle
+    // shared K/V rows from grouped query heads. No T*T global scratch is used.
+    const dim3 grid(static_cast<unsigned>(T),
+                    static_cast<unsigned>(H),
+                    static_cast<unsigned>(B));
+    k_attn_backward_recompute<<<grid, 32>>>(
+        q, k, v, attn_out, dout, dq, dk, dv, segment_ids,
+        T, H, KV, hd, scale, window);
+    CU_CHECK2(cudaGetLastError());
 }
+
 __device__ __forceinline__ size_t decode_ring_slot(int j, int pinned_prefix,
                                                      int ring_start, int ring_capacity) {
     if (j < pinned_prefix) return (size_t)j;
