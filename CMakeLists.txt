@@ -450,6 +450,12 @@ if(GAI_HAVE_CUDA)
         gai_apply_cxx_flags(gai_cuda_optimizer_test)
         add_test(NAME cuda_optimizer_parity COMMAND gai_cuda_optimizer_test)
     endif()
+
+    if(EXISTS ${CMAKE_SOURCE_DIR}/tools/optimizer_bench.cpp)
+        add_executable(gai_optimizer_bench tools/optimizer_bench.cpp)
+        target_link_libraries(gai_optimizer_bench PRIVATE gai_core)
+        gai_apply_cxx_flags(gai_optimizer_bench)
+    endif()
 endif()
 
 # ══════════════════════════════════════════════════════════════════════════════
