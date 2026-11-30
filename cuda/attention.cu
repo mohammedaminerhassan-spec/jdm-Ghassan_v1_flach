@@ -501,7 +501,7 @@ __global__ void k_attn_backward_recompute(
         ? segment_ids[static_cast<size_t>(b) * T + tq] : 0;
 
     // Pass 1: stable log-sum-exp for this query row.
-    float row_max = -CUDART_INF_F;
+    float row_max = -INFINITY;
     float row_sum = 0.0f;
     for (int j = j0; j <= tq; ++j) {
         if (segment_ids && seg_t >= 0 &&
