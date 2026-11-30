@@ -57,22 +57,27 @@ void mpi_allreduce_chunked(void* buffer, size_t numel, MPI_Datatype type) {
     }
 }
 
-void mpi_broadcast_chunked(void* buffer, size_t numel, int dtype_size,
+void mpi_broadcast_chunked(void* buffer, size_t count, int element_bytes,
                            MPI_Datatype type, int root) {
-    GAI_CHECK(dtype_size > 0 &&
-              numel <= (std::numeric_limits<size_t>::max)() /
-                           static_cast<size_t>(dtype_size),
+    GAI_CHECK(element_bytes > 0 &&
+              count <= (std::numeric_limits<size_t>::max)() /
+                           static_cast<size_t>(element_bytes),
               "MPI broadcast byte count overflow");
-    const size_t total_bytes = numel * static_cast<size_t>(dtype_size);
+    const size_t total_bytes = count * static_cast<size_t>(element_bytes);
     auto* bytes = static_cast<unsigned char*>(buffer);
     size_t offset = 0;
+    size_t remaining = count;
     constexpr size_t kMaxCount = static_cast<size_t>(INT_MAX);
-    while (offset < total_bytes) {
-        const int count = static_cast<int>(std::min(total_bytes - offset, kMaxCount));
-        mpi_check(MPI_Bcast(bytes + offset, count, type, root, MPI_COMM_WORLD),
+    while (remaining > 0) {
+        const int chunk_count = static_cast<int>(std::min(remaining, kMaxCount));
+        mpi_check(MPI_Bcast(bytes + offset, chunk_count, type, root, MPI_COMM_WORLD),
                   "Bcast");
-        offset += static_cast<size_t>(count);
+        const size_t sent_bytes = static_cast<size_t>(chunk_count) *
+                                  static_cast<size_t>(element_bytes);
+        offset += sent_bytes;
+        remaining -= static_cast<size_t>(chunk_count);
     }
+    (void)total_bytes;
 }
 
 void mpi_allreduce_f16_inplace(void* buffer, size_t numel) {
@@ -442,11 +447,20 @@ void DistributedContext::broadcast(void* buffer, size_t numel, int dtype_size, i
 #elif defined(GAI_MPI)
 
     MPI_Datatype mpi_type = MPI_BYTE;
-    int byte_width = 1;
-    if (dtype_size == 2) byte_width = 2;
-    else if (dtype_size == 4) { mpi_type = MPI_FLOAT; byte_width = 4; }
-    else if (dtype_size == 8) { mpi_type = MPI_DOUBLE; byte_width = 8; }
-    mpi_broadcast_chunked(buffer, numel, byte_width, mpi_type, root);
+    size_t mpi_count = numel;
+    int bytes_per_mpi_element = 1;
+    if (dtype_size == 2) {
+        GAI_CHECK(numel <= (std::numeric_limits<size_t>::max)() / 2,
+                  "MPI broadcast FP16 byte count overflow");
+        mpi_count = numel * 2;
+    } else if (dtype_size == 4) {
+        mpi_type = MPI_FLOAT;
+        bytes_per_mpi_element = 4;
+    } else if (dtype_size == 8) {
+        mpi_type = MPI_DOUBLE;
+        bytes_per_mpi_element = 8;
+    }
+    mpi_broadcast_chunked(buffer, mpi_count, bytes_per_mpi_element, mpi_type, root);
     ops::perf_note_sync();
 #else
     (void)buffer; (void)numel; (void)dtype_size; (void)root;
