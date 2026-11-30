@@ -772,6 +772,22 @@ void add_inplace(float* a, const float* b, i64 n) {
     k_add_inplace<<<grid_for(n, 256), 256>>>(a, b, n);
     CU_CHECK(cudaGetLastError());
 }
+
+__global__ void k_muon_ns_update(float* x, const float* y,
+                                 float alpha, float beta, i64 n) {
+    i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (; i < n; i += stride)
+        x[i] = alpha * x[i] + beta * y[i];
+}
+
+void muon_ns_update(float* x, const float* y, float alpha, float beta, i64 n) {
+    if (n <= 0) return;
+    GAI_CHECK(x && y, "muon_ns_update: null CUDA pointer");
+    k_muon_ns_update<<<grid_for(n, 256), 256>>>(x, y, alpha, beta, n);
+    CU_CHECK(cudaGetLastError());
+}
+
 void scale_inplace(float* a, float s, i64 n) {
     if (n <= 0) return;
     k_scale<<<grid_for(n, 256), 256>>>(a, s, n);
