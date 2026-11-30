@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <initializer_list>
 #include <sstream>
 #include <thread>
 
@@ -30,15 +32,70 @@
 #include <vector>
 
 namespace {
-void mpi_allreduce_f16_inplace(void* buffer, size_t numel) {
-    std::vector<float> tmp(numel);
-    const u16* h = static_cast<const u16*>(buffer);
-    for (size_t i = 0; i < numel; ++i) tmp[i] = fp16_to_fp32(h[i]);
-    MPI_Allreduce(MPI_IN_PLACE, tmp.data(), static_cast<int>(numel),
-                  MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-    u16* out = static_cast<u16*>(buffer);
-    for (size_t i = 0; i < numel; ++i) out[i] = fp32_to_fp16(tmp[i]);
+void mpi_check(int error, const char* operation) {
+    if (error == MPI_SUCCESS) return;
+    char message[MPI_MAX_ERROR_STRING]{};
+    int length = 0;
+    MPI_Error_string(error, message, &length);
+    GAI_FAIL(std::string("MPI ") + operation + " failed: " +
+             std::string(message, static_cast<size_t>(std::max(length, 0))));
 }
+
+void mpi_allreduce_chunked(void* buffer, size_t numel, MPI_Datatype type) {
+    int element_bytes = 0;
+    mpi_check(MPI_Type_size(type, &element_bytes), "Type_size");
+    GAI_CHECK(element_bytes > 0, "MPI datatype has an invalid element size");
+    auto* bytes = static_cast<unsigned char*>(buffer);
+    size_t offset = 0;
+    constexpr size_t kMaxCount = static_cast<size_t>(INT_MAX);
+    while (offset < numel) {
+        const int count = static_cast<int>(std::min(numel - offset, kMaxCount));
+        void* chunk = bytes + offset * static_cast<size_t>(element_bytes);
+        mpi_check(MPI_Allreduce(MPI_IN_PLACE, chunk, count, type, MPI_SUM,
+                                MPI_COMM_WORLD), "Allreduce");
+        offset += static_cast<size_t>(count);
+    }
+}
+
+void mpi_broadcast_chunked(void* buffer, size_t numel, int dtype_size,
+                           MPI_Datatype type, int root) {
+    GAI_CHECK(dtype_size > 0 &&
+              numel <= (std::numeric_limits<size_t>::max)() /
+                           static_cast<size_t>(dtype_size),
+              "MPI broadcast byte count overflow");
+    const size_t total_bytes = numel * static_cast<size_t>(dtype_size);
+    auto* bytes = static_cast<unsigned char*>(buffer);
+    size_t offset = 0;
+    constexpr size_t kMaxCount = static_cast<size_t>(INT_MAX);
+    while (offset < total_bytes) {
+        const int count = static_cast<int>(std::min(total_bytes - offset, kMaxCount));
+        mpi_check(MPI_Bcast(bytes + offset, count, type, root, MPI_COMM_WORLD),
+                  "Bcast");
+        offset += static_cast<size_t>(count);
+    }
+}
+
+void mpi_allreduce_f16_inplace(void* buffer, size_t numel) {
+    u16* values = static_cast<u16*>(buffer);
+    constexpr size_t kChunk = 1u << 20;
+    std::vector<float> temporary(std::min(numel, kChunk));
+    size_t offset = 0;
+    while (offset < numel) {
+        const size_t count = std::min(numel - offset, temporary.size());
+        for (size_t i = 0; i < count; ++i)
+            temporary[i] = fp16_to_fp32(values[offset + i]);
+        mpi_check(MPI_Allreduce(MPI_IN_PLACE, temporary.data(),
+                                static_cast<int>(count), MPI_FLOAT, MPI_SUM,
+                                MPI_COMM_WORLD), "Allreduce(FP16 staging)");
+        for (size_t i = 0; i < count; ++i)
+            values[offset + i] = fp32_to_fp16(temporary[i]);
+        offset += count;
+    }
+}
+}
+#endif
+
+namespace gai {}
 }
 #endif
 
@@ -214,7 +271,10 @@ void DistributedContext::all_reduce_sum(float* buffer, size_t numel) {
 }
 
 void DistributedContext::all_reduce_sum_i64(int64_t* buffer, size_t numel) {
-    if (world_size_ <= 1) return;
+    if (world_size_ <= 1 || numel == 0) return;
+    GAI_CHECK(buffer != nullptr, "all_reduce_sum_i64: null buffer");
+    GAI_CHECK(numel <= (std::numeric_limits<size_t>::max)() / sizeof(int64_t),
+              "all_reduce_sum_i64: byte count overflow");
 
 #ifdef GAI_NCCL
 
@@ -229,7 +289,7 @@ void DistributedContext::all_reduce_sum_i64(int64_t* buffer, size_t numel) {
     if (back) CU_RT_CHECK(cudaMemcpy(buffer, dev, numel * sizeof(int64_t), cudaMemcpyDeviceToHost));
     ops::perf_note_sync();
 #elif defined(GAI_MPI)
-    MPI_Allreduce(MPI_IN_PLACE, buffer, static_cast<int>(numel), MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    mpi_allreduce_chunked(buffer, numel, MPI_INT64_T);
     ops::perf_note_sync();
 #else
     (void)buffer; (void)numel;
@@ -237,7 +297,13 @@ void DistributedContext::all_reduce_sum_i64(int64_t* buffer, size_t numel) {
 }
 
 void DistributedContext::all_reduce_sum(void* buffer, size_t numel, int dtype_size) {
-    if (world_size_ <= 1) return;
+    if (world_size_ <= 1 || numel == 0) return;
+    GAI_CHECK(buffer != nullptr, "all_reduce_sum: null buffer");
+    GAI_CHECK(dtype_size == 1 || dtype_size == 2 || dtype_size == 4 || dtype_size == 8,
+              "all_reduce_sum: unsupported dtype_size");
+    GAI_CHECK(numel <= (std::numeric_limits<size_t>::max)() /
+                       static_cast<size_t>(dtype_size),
+              "all_reduce_sum: byte count overflow");
 
 #ifdef GAI_NCCL
 
@@ -274,7 +340,7 @@ void DistributedContext::all_reduce_sum(void* buffer, size_t numel, int dtype_si
         else if (dtype_size == 4) mpi_type = MPI_FLOAT;
         else if (dtype_size == 8) mpi_type = MPI_DOUBLE;
         else GAI_FAIL("MPI all_reduce: unsupported dtype_size " + std::to_string(dtype_size));
-        MPI_Allreduce(MPI_IN_PLACE, buffer, static_cast<int>(numel), mpi_type, MPI_SUM, MPI_COMM_WORLD);
+        mpi_allreduce_chunked(buffer, numel, mpi_type);
     }
     ops::perf_note_sync();
 #else
@@ -283,7 +349,13 @@ void DistributedContext::all_reduce_sum(void* buffer, size_t numel, int dtype_si
 }
 
 void DistributedContext::all_reduce_sum_nosync(void* buffer, size_t numel, int dtype_size) {
-    if (world_size_ <= 1) return;
+    if (world_size_ <= 1 || numel == 0) return;
+    GAI_CHECK(buffer != nullptr, "all_reduce_sum_nosync: null buffer");
+    GAI_CHECK(dtype_size == 1 || dtype_size == 2 || dtype_size == 4 || dtype_size == 8,
+              "all_reduce_sum_nosync: unsupported dtype_size");
+    GAI_CHECK(numel <= (std::numeric_limits<size_t>::max)() /
+                       static_cast<size_t>(dtype_size),
+              "all_reduce_sum_nosync: byte count overflow");
 
 #ifdef GAI_NCCL
     ncclDataType_t nccl_dtype = ncclFloat32;
@@ -310,7 +382,7 @@ void DistributedContext::all_reduce_sum_nosync(void* buffer, size_t numel, int d
         else if (dtype_size == 4) mpi_type = MPI_FLOAT;
         else if (dtype_size == 8) mpi_type = MPI_DOUBLE;
         else GAI_FAIL("MPI all_reduce_nosync: unsupported dtype_size " + std::to_string(dtype_size));
-        MPI_Allreduce(MPI_IN_PLACE, buffer, static_cast<int>(numel), mpi_type, MPI_SUM, MPI_COMM_WORLD);
+        mpi_allreduce_chunked(buffer, numel, mpi_type);
     }
 #else
     (void)buffer; (void)numel; (void)dtype_size;
@@ -340,7 +412,14 @@ void DistributedContext::sync_stream() {
 }
 
 void DistributedContext::broadcast(void* buffer, size_t numel, int dtype_size, int root) {
-    if (world_size_ <= 1) return;
+    if (world_size_ <= 1 || numel == 0) return;
+    GAI_CHECK(buffer != nullptr, "broadcast: null buffer");
+    GAI_CHECK(root >= 0 && root < world_size_, "broadcast: root rank is out of range");
+    GAI_CHECK(dtype_size == 1 || dtype_size == 2 || dtype_size == 4 || dtype_size == 8,
+              "broadcast: unsupported dtype_size");
+    GAI_CHECK(numel <= (std::numeric_limits<size_t>::max)() /
+                       static_cast<size_t>(dtype_size),
+              "broadcast: byte count overflow");
 
 #ifdef GAI_NCCL
     ncclDataType_t nccl_dtype = ncclFloat32;
@@ -363,14 +442,11 @@ void DistributedContext::broadcast(void* buffer, size_t numel, int dtype_size, i
 #elif defined(GAI_MPI)
 
     MPI_Datatype mpi_type = MPI_BYTE;
-    size_t count = numel;
-    if (dtype_size == 2) count = numel * 2;
-    else if (dtype_size == 4) mpi_type = MPI_FLOAT;
-    else if (dtype_size == 8) mpi_type = MPI_DOUBLE;
-    else if (dtype_size != 1)
-        GAI_FAIL("MPI broadcast: unsupported dtype_size " + std::to_string(dtype_size));
-
-    MPI_Bcast(buffer, static_cast<int>(count), mpi_type, root, MPI_COMM_WORLD);
+    int byte_width = 1;
+    if (dtype_size == 2) byte_width = 2;
+    else if (dtype_size == 4) { mpi_type = MPI_FLOAT; byte_width = 4; }
+    else if (dtype_size == 8) { mpi_type = MPI_DOUBLE; byte_width = 8; }
+    mpi_broadcast_chunked(buffer, numel, byte_width, mpi_type, root);
     ops::perf_note_sync();
 #else
     (void)buffer; (void)numel; (void)dtype_size; (void)root;
@@ -431,7 +507,7 @@ DistributedContext::Config distributed_config_from_env(int default_world_size) {
     cfg.local_rank = local_name ? parse_int(local_name, 0, 0, INT_MAX) : 0;
 
     if (const char* master_addr = std::getenv("MASTER_ADDR")) {
-        GAI_CHECK(*master_addr != '\\0', "[dist] MASTER_ADDR must not be empty");
+        GAI_CHECK(*master_addr != 0, "[dist] MASTER_ADDR must not be empty");
         cfg.master_addr = master_addr;
     }
     if (std::getenv("MASTER_PORT"))
