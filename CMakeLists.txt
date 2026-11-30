@@ -443,6 +443,13 @@ if(GAI_HAVE_CUDA)
     else()
         message(STATUS "[ghassan-ai] CUDA parity tests not present; CPU regression suite remains mandatory")
     endif()
+
+    if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cuda_optimizer_test.cpp)
+        add_executable(gai_cuda_optimizer_test tests/cuda_optimizer_test.cpp)
+        target_link_libraries(gai_cuda_optimizer_test PRIVATE gai_core)
+        gai_apply_cxx_flags(gai_cuda_optimizer_test)
+        add_test(NAME cuda_optimizer_parity COMMAND gai_cuda_optimizer_test)
+    endif()
 endif()
 
 # ══════════════════════════════════════════════════════════════════════════════
