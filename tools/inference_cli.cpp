@@ -704,11 +704,19 @@ static int cmd_logits(const Args& args) {
             if (end == std::string::npos) end = spec.size();
             const std::string tok = spec.substr(pos, end - pos);
             if (!tok.empty()) {
-                const int v = std::atoi(tok.c_str());
-                GAI_CHECK(v >= 0 && v < lm.model->config().vocab_size,
-                          strfmt("--ids: %d is out of the vocabulary (0..%d)",
-                                 v, lm.model->config().vocab_size - 1));
-                ids.push_back(v);
+                size_t consumed = 0;
+                long long parsed = 0;
+                try {
+                    parsed = std::stoll(tok, &consumed, 10);
+                } catch (...) {
+                    GAI_FAIL("--ids contains a non-integer token: '" + tok + "'");
+                }
+                GAI_CHECK(consumed == tok.size(),
+                          "--ids contains trailing characters in token: '" + tok + "'");
+                GAI_CHECK(parsed >= 0 && parsed < lm.model->config().vocab_size,
+                          strfmt("--ids: %lld is out of the vocabulary (0..%d)",
+                                 parsed, lm.model->config().vocab_size - 1));
+                ids.push_back(static_cast<i32>(parsed));
             }
             pos = end + 1;
         }
