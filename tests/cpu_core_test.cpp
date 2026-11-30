@@ -156,6 +156,96 @@ int main() {
     require(rmse(odd.f32(), int4_back.f32(), odd.numel()) < 0.12,
             "INT4 symmetric round-trip error exceeded tolerance");
 
+    // INT8 asymmetric must preserve one-sided ranges and constant tensors.
+    auto check_asymmetric_round_trip = [&](const std::vector<float>& values,
+                                           const char* message) {
+        Tensor input({static_cast<i64>(values.size())}, DType::F32, Device::CPU);
+        for (i64 i = 0; i < input.numel(); ++i)
+            input.f32()[i] = values[static_cast<size_t>(i)];
+        quant::QuantizedTensor packed = quant::quantize(input, asym_cfg);
+        Tensor restored = quant::dequantize(packed);
+        require(restored.defined() && restored.numel() == input.numel(), message);
+        for (i64 i = 0; i < input.numel(); ++i) {
+            const float expected = input.f32()[i];
+            const float actual = restored.f32()[i];
+            const float tolerance = 2e-5f * std::max(1.0f, std::fabs(expected));
+            require(std::isfinite(actual) && std::fabs(actual - expected) <= tolerance,
+                    message);
+        }
+    };
+    check_asymmetric_round_trip({10.0f, 20.0f, 30.0f, 40.0f},
+                                "INT8 asymmetric positive-only range failed");
+    check_asymmetric_round_trip({-40.0f, -30.0f, -20.0f, -10.0f},
+                                "INT8 asymmetric negative-only range failed");
+    check_asymmetric_round_trip({1000.0f, 1000.0f, 1000.0f},
+                                "INT8 asymmetric positive constant failed");
+    check_asymmetric_round_trip({-1000.0f, -1000.0f, -1000.0f},
+                                "INT8 asymmetric negative constant failed");
+    check_asymmetric_round_trip({0.0f, 0.0f, 0.0f},
+                                "INT8 asymmetric zero constant failed");
+
+    // The attention backward scratch is consumed in-place: dV uses P first,
+    // then backward overwrites P with dS. Verify masked/windowed gradients
+    // against finite differences to protect that workspace reuse.
+    {
+        constexpr int B = 1, T = 4, H = 2, KV = 1, HD = 2;
+        constexpr float scale = 0.7f, eps = 2e-3f;
+        const i32 segments[B * T] = {0, 0, 1, 1};
+        Tensor q({B * T * H * HD}, DType::F32, Device::CPU);
+        Tensor k({B * T * KV * HD}, DType::F32, Device::CPU);
+        Tensor v({B * T * KV * HD}, DType::F32, Device::CPU);
+        Tensor dout({B * T * H * HD}, DType::F32, Device::CPU);
+        Tensor out({B * T * H * HD}, DType::F32, Device::CPU);
+        Tensor probs({B * H * T * T}, DType::F32, Device::CPU);
+        Tensor dq({B * T * H * HD}, DType::F32, Device::CPU);
+        Tensor dk({B * T * KV * HD}, DType::F32, Device::CPU);
+        Tensor dv({B * T * KV * HD}, DType::F32, Device::CPU);
+        for (i64 i = 0; i < q.numel(); ++i) {
+            q.f32()[i] = 0.2f * std::sin(static_cast<float>(i) * 0.31f);
+            dout.f32()[i] = 0.3f * std::cos(static_cast<float>(i) * 0.23f);
+        }
+        for (i64 i = 0; i < k.numel(); ++i) {
+            k.f32()[i] = 0.25f * std::cos(static_cast<float>(i) * 0.19f);
+            v.f32()[i] = 0.4f * std::sin(static_cast<float>(i) * 0.27f);
+        }
+        auto objective = [&]() {
+            Tensor y({B * T * H * HD}, DType::F32, Device::CPU);
+            ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
+                                      y.f32(), nullptr, B, T, H, KV, HD, scale, 2,
+                                      segments);
+            long double sum = 0.0L;
+            for (i64 i = 0; i < y.numel(); ++i)
+                sum += static_cast<long double>(y.f32()[i]) * dout.f32()[i];
+            return static_cast<double>(sum);
+        };
+        ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
+                                  out.f32(), probs.f32(), B, T, H, KV, HD,
+                                  scale, 2, segments);
+        dq.zero_(); dk.zero_(); dv.zero_();
+        ops::attention_backward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
+                                   probs.f32(), dout.f32(), dq.f32(), dk.f32(), dv.f32(),
+                                   B, T, H, KV, HD, scale, 2);
+        auto check_finite_difference = [&](Tensor& parameter, Tensor& gradient,
+                                           const char* message) {
+            for (i64 i = 0; i < parameter.numel(); ++i) {
+                const float saved = parameter.f32()[i];
+                parameter.f32()[i] = saved + eps;
+                const double plus = objective();
+                parameter.f32()[i] = saved - eps;
+                const double minus = objective();
+                parameter.f32()[i] = saved;
+                const double numeric = (plus - minus) / (2.0 * eps);
+                const double analytic = gradient.f32()[i];
+                const double tolerance = 2e-3 + 2e-2 * std::fabs(numeric);
+                require(std::isfinite(analytic) &&
+                        std::fabs(analytic - numeric) <= tolerance, message);
+            }
+        };
+        check_finite_difference(q, dq, "attention dq finite-difference mismatch");
+        check_finite_difference(k, dk, "attention dk finite-difference mismatch");
+        check_finite_difference(v, dv, "attention dv finite-difference mismatch");
+    }
+
     // P5/P6 are binary Netpbm formats; cover grayscale, RGB and 16-bit samples.
     const std::filesystem::path ppm_dir =
         std::filesystem::temp_directory_path() / "ghassan_ppm_regression";
