@@ -77,6 +77,8 @@ AdamW::AdamW(Model& model, AdamWConfig cfg) : model_(model), cfg_(cfg) {
         m_.push_back(Tensor::zeros(p->shape, DType::F32, model_.device()));
         v_.push_back(Tensor::zeros(p->shape, DType::F32, model_.device()));
     }
+    grad_parts_.reserve(model_.parameters().size());
+    update_params_.reserve(model_.parameters().size());
 }
 
 double AdamW::step(float lr, float grad_scale) {
@@ -86,15 +88,12 @@ double AdamW::step(float lr, float grad_scale) {
     auto& params = model_.parameters();
     validate_moment_table("adamw", params, m_, v_);
 
-    std::vector<std::pair<const float*, i64>> parts;
-    parts.reserve(params.size());
+    grad_parts_.clear();
     for (Parameter* p : params) {
-        if (!p->g.defined()) continue;
-        if (p->frozen) continue;
-        if (p->numel() == 0) continue;
-        parts.emplace_back(p->g.f32(), p->numel());
+        if (!p->g.defined() || p->frozen || p->numel() <= 0) continue;
+        grad_parts_.emplace_back(p->g.f32(), p->numel());
     }
-    double sq = ops::global_sq_norm_multi(dev, parts);
+    double sq = ops::global_sq_norm_multi(dev, grad_parts_);
     double gnorm = std::sqrt(sq) * static_cast<double>(grad_scale);
     last_grad_norm_ = gnorm;
 
@@ -115,8 +114,7 @@ double AdamW::step(float lr, float grad_scale) {
     const float bc1 = 1.0f - std::pow(cfg_.beta1, static_cast<float>(t_));
     const float bc2 = 1.0f - std::pow(cfg_.beta2, static_cast<float>(t_));
 
-    std::vector<ops::AdamWParamView> update_params;
-    update_params.reserve(params.size());
+    update_params_.clear();
     for (size_t i = 0; i < params.size(); ++i) {
         Parameter* p = params[i];
         if (!p->g.defined() || p->frozen || p->numel() <= 0) continue;
@@ -129,14 +127,14 @@ double AdamW::step(float lr, float grad_scale) {
                              static_cast<const void*>(p->g.f32()),
                              static_cast<const void*>(m_[i].f32()),
                              static_cast<const void*>(v_[i].f32())));
-        update_params.push_back(ops::AdamWParamView{
+        update_params_.push_back(ops::AdamWParamView{
             p->w.f32(), p->g.f32(), m_[i].f32(), v_[i].f32(),
             p->numel(), wd
         });
     }
 
     // One multi-tensor dispatch replaces one CUDA kernel launch per Parameter.
-    ops::adamw_step_multi(dev, update_params, lr, cfg_.beta1, cfg_.beta2,
+    ops::adamw_step_multi(dev, update_params_, lr, cfg_.beta1, cfg_.beta2,
                           cfg_.eps, bc1, bc2, effective_scale);
     return gnorm;
 }
