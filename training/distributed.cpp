@@ -1,6 +1,7 @@
 #include "training/distributed.h"
 #include "core/ops.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <climits>
