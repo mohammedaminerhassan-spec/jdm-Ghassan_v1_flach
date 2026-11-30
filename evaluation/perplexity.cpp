@@ -42,6 +42,7 @@ PerplexityResult evaluate_shard_perplexity(Generator& generator,
     BatchSpec spec{batch_size, seq_len, pack_sequences};
     DataLoader loader;
     loader.set_vocab_size(generator.vocab_size());
+    loader.set_tokenizer_fingerprint(generator.tokenizer_fingerprint());
     GAI_CHECK(loader.open_glob(shard_dir, prefix, spec, seed),
               "no held-out shards found for perplexity: " + shard_dir);
     double sum = 0.0;

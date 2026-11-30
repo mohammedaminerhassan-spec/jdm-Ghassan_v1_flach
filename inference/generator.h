@@ -79,6 +79,7 @@ public:
     KVCache& cache() { return cache_; }
     int context_used() const { return cache_.length(); }
     int vocab_size() const { return model_.config().vocab_size; }
+    u64 tokenizer_fingerprint() const { return tok_.fingerprint(); }
     bool has_attention_layers() const;
 
 private:
