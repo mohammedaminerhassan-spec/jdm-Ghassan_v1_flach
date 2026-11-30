@@ -196,7 +196,6 @@ int main() {
         Tensor v({B * T * KV * HD}, DType::F32, Device::CPU);
         Tensor dout({B * T * H * HD}, DType::F32, Device::CPU);
         Tensor out({B * T * H * HD}, DType::F32, Device::CPU);
-        Tensor probs({B * H * T * T}, DType::F32, Device::CPU);
         Tensor dq({B * T * H * HD}, DType::F32, Device::CPU);
         Tensor dk({B * T * KV * HD}, DType::F32, Device::CPU);
         Tensor dv({B * T * KV * HD}, DType::F32, Device::CPU);
@@ -210,12 +209,8 @@ int main() {
         }
         auto objective = [&]() {
             Tensor y({B * T * H * HD}, DType::F32, Device::CPU);
-            Tensor p({B * H * T * T}, DType::F32, Device::CPU);
-            // Match the training path: materialized probabilities are required
-            // by the backward pass; the no-probability path is a separate
-            // online-softmax inference/eval implementation.
             ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
-                                      y.f32(), p.f32(), B, T, H, KV, HD, scale, 2,
+                                      y.f32(), nullptr, B, T, H, KV, HD, scale, 2,
                                       segments);
             long double sum = 0.0L;
             for (i64 i = 0; i < y.numel(); ++i)
@@ -223,12 +218,12 @@ int main() {
             return static_cast<double>(sum);
         };
         ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
-                                  out.f32(), probs.f32(), B, T, H, KV, HD,
+                                  out.f32(), nullptr, B, T, H, KV, HD,
                                   scale, 2, segments);
         dq.zero_(); dk.zero_(); dv.zero_();
         ops::attention_backward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
-                                   probs.f32(), dout.f32(), dq.f32(), dk.f32(), dv.f32(),
-                                   B, T, H, KV, HD, scale, 2);
+                                   out.f32(), dout.f32(), dq.f32(), dk.f32(), dv.f32(),
+                                   B, T, H, KV, HD, scale, 2, segments);
         auto check_finite_difference = [&](Tensor& parameter, Tensor& gradient,
                                            const char* message) {
             for (i64 i = 0; i < parameter.numel(); ++i) {
