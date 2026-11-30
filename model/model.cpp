@@ -1839,7 +1839,6 @@ size_t Model::estimate_activation_bytes_for(const ModelConfig& cfg, bool fp16_on
         if (cfg.use_moe) per_layer = sat_add(per_layer, sat_mul(N, (static_cast<u64>(cfg.num_experts) + 3 * static_cast<u64>(cfg.moe_top_k))));
         if (cfg.use_qk_norm) per_layer = sat_add(per_layer, sat_mul(N, (static_cast<u64>(cfg.num_heads) + static_cast<u64>(cfg.num_kv_heads) + qd + kvd)));
         e = sat_add(e, sat_mul(L, per_layer));
-        e = sat_add(e, sat_mul(sat_mul(static_cast<u64>(B), static_cast<u64>(cfg.num_heads)), sat_mul(static_cast<u64>(T), static_cast<u64>(T))));
         if (!cfg.use_moe) {
             e = sat_add(e, sat_mul(N, (5 * d + qd * 2 + kvd * 2 + F * 3 + V + 2)));
         } else {

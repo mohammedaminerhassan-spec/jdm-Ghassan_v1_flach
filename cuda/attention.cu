@@ -314,6 +314,7 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
                                    const void* __restrict__ k,
                                    const void* __restrict__ v,
                                    bool kv_fp16, float* __restrict__ out,
+                                   const i32* __restrict__ segment_ids,
                                    int Tq, int Tk, int H, int KV, int hd,
                                    int q_pos_offset, float scale, int window) {
     const int b = static_cast<int>(blockIdx.z);
@@ -325,6 +326,8 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
     const bool valid_q = q_local < Tq;
     const int kvh = h / (H / KV);
     const int q_abs = valid_q ? q_pos_offset + q_local : 0;
+    const i32 query_segment = (segment_ids && valid_q)
+        ? segment_ids[static_cast<size_t>(b) * Tk + q_abs] : 0;
 
     float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -390,6 +393,9 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
             const int row_tile_end = min(tile_base + tile_count, q_abs + 1);
 
             for (int key_pos = row_tile_begin; key_pos < row_tile_end; ++key_pos) {
+                if (segment_ids && query_segment >= 0 &&
+                    segment_ids[static_cast<size_t>(b) * Tk + key_pos] != query_segment)
+                    continue;
                 const int kt = key_pos - tile_base;
                 const size_t kv_row = static_cast<size_t>(kt) * hd;
 
@@ -625,13 +631,13 @@ void attention_forward_kv_ex(const float* q, const void* k, const void* v,
         const size_t shared_bytes =
             2ull * 64ull * static_cast<size_t>(hd) * sizeof(float);
         k_attn_flash_tiled<64><<<grid, FLASH_THREADS, shared_bytes>>>(
-            q, k, v, kv_fp16, out, Tq, Tk, H, KV, hd,
+            q, k, v, kv_fp16, out, nullptr, Tq, Tk, H, KV, hd,
             q_pos_offset, scale, window);
     } else {
         const size_t shared_bytes =
             2ull * 32ull * static_cast<size_t>(hd) * sizeof(float);
         k_attn_flash_tiled<32><<<grid, FLASH_THREADS, shared_bytes>>>(
-            q, k, v, kv_fp16, out, Tq, Tk, H, KV, hd,
+            q, k, v, kv_fp16, out, nullptr, Tq, Tk, H, KV, hd,
             q_pos_offset, scale, window);
     }
     CU_CHECK2(cudaGetLastError());
@@ -655,13 +661,10 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
                   bh * tt <= (std::numeric_limits<size_t>::max)() / sizeof(float),
                   "cuda attention_ex: score workspace overflow");
     }
-    // Fast path: flash attention tiled kernel when we don't need to
-    // materialize the [B,H,T,T] score matrix. Saves BH*T*T*4 bytes of VRAM
-    // and two batched-GEMM passes. Used by training forward (probs==nullptr)
-    // and by any caller that only needs the attention output. Requires
-    // segment_ids == nullptr because the tiled kernel does not implement
-    // packed-sequence (cross-document) masking.
-    if (probs == nullptr && segment_ids == nullptr) {
+    // Fast path: tiled online-softmax when probabilities are not requested.
+    // Packed-sequence masks are applied inside the same kernel; no [B,H,T,T]
+    // score/probability matrix is materialized.
+    if (probs == nullptr) {
         const unsigned q_blocks = static_cast<unsigned>(
             (T + FLASH_Q_TILE - 1) / FLASH_Q_TILE);
         const dim3 grid(q_blocks, static_cast<unsigned>(H),
@@ -670,13 +673,13 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
             const size_t shared_bytes =
                 2ull * 64ull * static_cast<size_t>(hd) * sizeof(float);
             k_attn_flash_tiled<64><<<grid, FLASH_THREADS, shared_bytes>>>(
-                q, k, v, false, out, T, T, H, KV, hd,
+                q, k, v, false, out, segment_ids, T, T, H, KV, hd,
                 0, scale, window);
         } else {
             const size_t shared_bytes =
                 2ull * 32ull * static_cast<size_t>(hd) * sizeof(float);
             k_attn_flash_tiled<32><<<grid, FLASH_THREADS, shared_bytes>>>(
-                q, k, v, false, out, T, T, H, KV, hd,
+                q, k, v, false, out, segment_ids, T, T, H, KV, hd,
                 0, scale, window);
         }
         CU_CHECK2(cudaGetLastError());

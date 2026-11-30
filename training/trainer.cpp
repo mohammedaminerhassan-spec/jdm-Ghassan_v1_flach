@@ -718,17 +718,8 @@ Trainer::Trainer(Model& model, TrainerConfig cfg)
     else
         act_ = model_.make_activations(cfg_.batch_size, cfg_.seq_len, true, cfg_.ce_chunks);
 
-    {
-        double probs_mb = (double)cfg_.batch_size * model_.config().num_heads *
-                          cfg_.seq_len * cfg_.seq_len * 4.0 / (1024.0 * 1024.0);
-        if (probs_mb > 800.0)
-            GAI_FAIL(strfmt("OOM guard: attention T^2 buffer %.0fMB (B=%d H=%d T=%d) will OOM T4 16GB. "
-                            "Halve seq_len (512 for 1B) or batch_size before training.",
-                            probs_mb, cfg_.batch_size, model_.config().num_heads, cfg_.seq_len));
-        if (probs_mb > 400.0)
-            log_warn(strfmt("[mem ] attention T^2 buffer %.0fMB (B=%d H=%d T=%d): halve seq_len for 1B/T4",
-                            probs_mb, cfg_.batch_size, model_.config().num_heads, cfg_.seq_len));
-    }
+    // FlashAttention forward/backward recompute probabilities and do not
+    // allocate a [B,H,T,T] attention matrix.
 
     if (have_val_)
         eval_act_ = model_.make_activations(cfg_.batch_size, cfg_.seq_len, false);
