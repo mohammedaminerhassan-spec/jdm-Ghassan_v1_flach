@@ -3,7 +3,9 @@
 #include "core/json.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -16,15 +18,26 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string read_whole_file(const std::string& path, bool* ok = nullptr) {
+    constexpr uintmax_t kMaxMetadataBytes = 64ull << 20;
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec || size == 0 || size > kMaxMetadataBytes ||
+        size > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)())) {
+        if (ok) *ok = false;
+        return {};
+    }
     std::ifstream f(path, std::ios::binary);
     if (!f.good()) {
         if (ok) *ok = false;
         return {};
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
+    std::string contents(static_cast<size_t>(size), '\0');
+    if (!f.read(contents.data(), static_cast<std::streamsize>(size))) {
+        if (ok) *ok = false;
+        return {};
+    }
     if (ok) *ok = true;
-    return ss.str();
+    return contents;
 }
 
 }
@@ -168,10 +181,12 @@ Tensor SafeTensorsFile::read_f32(const std::string& name) const {
     for (i64 d : ti->shape) {
         if (d < 0) { bad_shape = true; break; }
         const uint64_t ud = static_cast<uint64_t>(d);
-        if (numel > maxv / ud) { bad_shape = true; break; }
+        if (ud != 0 && numel > maxv / ud) { bad_shape = true; break; }
         numel *= ud;
     }
-    if (bad_shape) return Tensor();
+    if (bad_shape || numel > static_cast<uint64_t>((std::numeric_limits<i64>::max)()) ||
+        numel > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
+        return Tensor();
 
     const uint64_t nbytes = ti->end - ti->begin;
     const size_t elem_bytes = ti->dtype == "F32" ? 4u
@@ -491,21 +506,35 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
     auto num = [&](const char* key, i64 def) -> i64 {
         return j.has(key) ? j.at(key).as_int(def) : def;
     };
+    auto int_num = [&](const char* key, i64 def) -> int {
+        const i64 value = num(key, def);
+        GAI_CHECK(value >= 0 && value <= std::numeric_limits<int>::max(),
+                  std::string("[hf] config field '") + key +
+                  "' must be a non-negative 32-bit integer");
+        return static_cast<int>(value);
+    };
     auto fnum = [&](const char* key, double def) -> double {
         return j.has(key) ? j.at(key).as_number(def) : def;
     };
+    auto float_num = [&](const char* key, double def) -> float {
+        const double value = fnum(key, def);
+        GAI_CHECK(std::isfinite(value) &&
+                  std::fabs(value) <= static_cast<double>(std::numeric_limits<float>::max()),
+                  std::string("[hf] config field '") + key + "' must be finite");
+        return static_cast<float>(value);
+    };
 
     cfg_ = ModelConfig{};
-    cfg_.hidden_size      = static_cast<int>(num("hidden_size", 0));
-    cfg_.num_layers       = static_cast<int>(num("num_hidden_layers", 0));
-    cfg_.num_heads        = static_cast<int>(num("num_attention_heads", 0));
-    cfg_.num_kv_heads     = static_cast<int>(num("num_key_value_heads",
-                                                  num("num_attention_heads", 0)));
-    cfg_.intermediate_size= static_cast<int>(num("intermediate_size", 0));
-    cfg_.vocab_size       = static_cast<int>(num("vocab_size", 0));
-    cfg_.max_seq_len      = static_cast<int>(num("max_position_embeddings", 4096));
-    cfg_.rms_eps          = static_cast<float>(fnum("rms_norm_eps", 1e-5));
-    cfg_.rope_theta       = static_cast<float>(fnum("rope_theta", 10000.0));
+    cfg_.hidden_size       = int_num("hidden_size", 0);
+    cfg_.num_layers        = int_num("num_hidden_layers", 0);
+    cfg_.num_heads         = int_num("num_attention_heads", 0);
+    cfg_.num_kv_heads      = int_num("num_key_value_heads",
+                                     num("num_attention_heads", 0));
+    cfg_.intermediate_size = int_num("intermediate_size", 0);
+    cfg_.vocab_size        = int_num("vocab_size", 0);
+    cfg_.max_seq_len       = int_num("max_position_embeddings", 4096);
+    cfg_.rms_eps           = float_num("rms_norm_eps", 1e-5);
+    cfg_.rope_theta        = float_num("rope_theta", 10000.0);
 
     cfg_.rope_type        = 1;
     cfg_.tie_embeddings   = j.has("tie_word_embeddings")
@@ -513,13 +542,11 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
                                 : true;
 
     if (j.has("head_dim")) {
-        const i64 hd = num("head_dim", 0);
-        if (hd > 0) cfg_.head_dim_override = static_cast<int>(hd);
+        cfg_.head_dim_override = int_num("head_dim", 0);
     }
 
     if (j.has("sliding_window")) {
-        const i64 sw = num("sliding_window", 0);
-        if (sw > 0) cfg_.sliding_window = static_cast<int>(sw);
+        cfg_.sliding_window = int_num("sliding_window", 0);
     }
     if (j.has("use_sliding_window")) {
         const bool use_sw = j.at("use_sliding_window").as_bool(false);
@@ -528,15 +555,14 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
     if (j.has("use_qkv_bias")) cfg_.use_qkv_bias = j.at("use_qkv_bias").as_bool(cfg_.use_qkv_bias);
     if (j.has("attention_bias")) cfg_.use_qkv_bias = j.at("attention_bias").as_bool(cfg_.use_qkv_bias);
 
-    const i64 experts = num("num_experts", 0);
+    const int experts = int_num("num_experts", 0);
     if (experts > 0) {
         cfg_.use_moe       = true;
-        cfg_.num_experts   = static_cast<int>(experts);
-        cfg_.moe_top_k     = static_cast<int>(num("num_experts_per_tok", 8));
-        cfg_.moe_expert_dim= static_cast<int>(num("moe_intermediate_size",
-                                                   cfg_.intermediate_size));
+        cfg_.num_experts   = experts;
+        cfg_.moe_top_k     = int_num("num_experts_per_tok", 8);
+        cfg_.moe_expert_dim= int_num("moe_intermediate_size", cfg_.intermediate_size);
         cfg_.shared_expert_intermediate_size =
-            static_cast<int>(num("shared_expert_intermediate_size", 0));
+            int_num("shared_expert_intermediate_size", 0);
         cfg_.moe_shared    = j.has("shared_expert_intermediate_size");
     }
 
@@ -544,31 +570,29 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
         j.has("model_type") ? j.at("model_type").as_string("") : "";
     if (model_type == "ghassan_hybrid")
         cfg_.arch = ModelConfig::ArchGranite;
-    const i64 local_experts = num("num_local_experts", 0);
+    const int local_experts = int_num("num_local_experts", 0);
     if (model_type == "ghassan_hybrid" || model_type == "granitemoehybrid" ||
         local_experts > 0) {
         cfg_.arch = ModelConfig::ArchGranite;
-        const i64 le = local_experts > 0 ? local_experts : num("num_experts", 0);
-        cfg_.use_moe        = true;
-        cfg_.num_experts    = static_cast<int>(le);
-        cfg_.moe_top_k      = static_cast<int>(num("num_experts_per_tok", 6));
-        cfg_.moe_expert_dim = static_cast<int>(num("intermediate_size", 0));
-        cfg_.moe_shared     = j.has("shared_intermediate_size");
-        cfg_.shared_expert_intermediate_size =
-            static_cast<int>(num("shared_intermediate_size", 0));
+        cfg_.use_moe = true;
+        cfg_.num_experts = local_experts > 0 ? local_experts : int_num("num_experts", 0);
+        cfg_.moe_top_k = int_num("num_experts_per_tok", 6);
+        cfg_.moe_expert_dim = int_num("intermediate_size", 0);
+        cfg_.moe_shared = j.has("shared_intermediate_size");
+        cfg_.shared_expert_intermediate_size = int_num("shared_intermediate_size", 0);
 
-        cfg_.embedding_multiplier = static_cast<float>(fnum("embedding_multiplier", 1.0));
-        cfg_.residual_multiplier  = static_cast<float>(fnum("residual_multiplier", 1.0));
-        cfg_.attention_multiplier = static_cast<float>(fnum("attention_multiplier", 0.0));
-        cfg_.logits_scaling       = static_cast<float>(fnum("logits_scaling", 1.0));
+        cfg_.embedding_multiplier = float_num("embedding_multiplier", 1.0);
+        cfg_.residual_multiplier = float_num("residual_multiplier", 1.0);
+        cfg_.attention_multiplier = float_num("attention_multiplier", 0.0);
+        cfg_.logits_scaling = float_num("logits_scaling", 1.0);
 
-        cfg_.mamba_n_heads    = static_cast<int>(num("mamba_n_heads", 48));
-        cfg_.mamba_d_head     = static_cast<int>(num("mamba_d_head", 64));
-        cfg_.mamba_d_state    = static_cast<int>(num("mamba_d_state", 128));
-        cfg_.mamba_n_groups   = static_cast<int>(num("mamba_n_groups", 1));
-        cfg_.mamba_d_conv     = static_cast<int>(num("mamba_d_conv", 4));
-        cfg_.mamba_expand     = static_cast<int>(num("mamba_expand", 2));
-        cfg_.mamba_chunk_size = static_cast<int>(num("mamba_chunk_size", 256));
+        cfg_.mamba_n_heads = int_num("mamba_n_heads", 48);
+        cfg_.mamba_d_head = int_num("mamba_d_head", 64);
+        cfg_.mamba_d_state = int_num("mamba_d_state", 128);
+        cfg_.mamba_n_groups = int_num("mamba_n_groups", 1);
+        cfg_.mamba_d_conv = int_num("mamba_d_conv", 4);
+        cfg_.mamba_expand = int_num("mamba_expand", 2);
+        cfg_.mamba_chunk_size = int_num("mamba_chunk_size", 256);
         cfg_.mamba_conv_bias  = j.has("mamba_conv_bias")
                                     ? j.at("mamba_conv_bias").as_bool(true)
                                     : true;
@@ -582,7 +606,10 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
                 : std::string("rope");
         cfg_.position_embedding = (pos == "nope") ? 1 : 0;
 
-        if (j.has("layer_types") && j.at("layer_types").is_array()) {
+        if (j.has("layer_types")) {
+            GAI_CHECK(j.at("layer_types").is_array() &&
+                      j.at("layer_types").size() == static_cast<size_t>(cfg_.num_layers),
+                      "[hf] layer_types must be an array with exactly num_hidden_layers entries");
             cfg_.layer_types.clear();
             for (const Json& el : j.at("layer_types").elements()) {
                 const std::string kind = el.as_string("");
@@ -597,12 +624,13 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
 
         log_info(strfmt("[hf] hybrid Mamba-2/MoE recognized: %d layers, %d experts, top-%d, "
                         "d=%d, d_inner=%d, arch=%s", cfg_.num_layers, cfg_.num_experts,
-                        cfg_.moe_top_k, cfg_.hidden_size, cfg_.mamba_expand * cfg_.hidden_size,
+                        cfg_.moe_top_k, cfg_.hidden_size,
+                        static_cast<i64>(cfg_.mamba_expand) * cfg_.hidden_size,
                         pos.c_str()));
     }
 
     if (j.has("router_aux_loss_coef")) {
-        cfg_.moe_aux_scale = static_cast<float>(fnum("router_aux_loss_coef", 0.0));
+        cfg_.moe_aux_scale = float_num("router_aux_loss_coef", 0.0);
     }
     if (j.has("moe_aux_free")) {
         cfg_.moe_aux_free = j.at("moe_aux_free").as_bool(false);
@@ -615,16 +643,30 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
         const double orig_max = rs.at("original_max_position_embeddings").as_number(0.0);
 
         if (type == "yarn" && factor > 1.0) {
+            GAI_CHECK(std::isfinite(factor) &&
+                      factor <= static_cast<double>(std::numeric_limits<float>::max()),
+                      "[hf] rope_scaling factor must be finite");
             cfg_.rope_scale = static_cast<float>(factor);
             if (orig_max > 0.0) {
-                cfg_.rope_yarn_low  = static_cast<float>(orig_max);
+                GAI_CHECK(std::isfinite(orig_max) &&
+                          orig_max <= static_cast<double>(std::numeric_limits<float>::max()) / factor,
+                          "[hf] rope_scaling original_max_position_embeddings is out of range");
+                cfg_.rope_yarn_low = static_cast<float>(orig_max);
                 cfg_.rope_yarn_high = static_cast<float>(orig_max * factor);
             }
             const double ms = rs.at("mscale").as_number(rs.at("mscale_all_dim").as_number(0.0));
-            if (ms > 0.0) cfg_.rope_yarn_mscale = static_cast<float>(ms);
+            if (ms > 0.0) {
+                GAI_CHECK(std::isfinite(ms) &&
+                          ms <= static_cast<double>(std::numeric_limits<float>::max()),
+                          "[hf] rope_scaling mscale must be finite");
+                cfg_.rope_yarn_mscale = static_cast<float>(ms);
+            }
             log_info(strfmt("[hf] rope_scaling yarn factor=%.2f orig_max=%.0f mscale=%.3f",
                             factor, orig_max, ms));
         } else if ((type == "linear" || type == "dynamic") && factor > 1.0) {
+            GAI_CHECK(std::isfinite(factor) &&
+                      factor <= static_cast<double>(std::numeric_limits<float>::max()),
+                      "[hf] rope_scaling factor must be finite");
             cfg_.rope_scale = static_cast<float>(factor);
             log_warn(strfmt("[hf] rope_scaling '%s' factor=%.2f mapped onto the NTK-by-factor "
                             "approximation (not bit-exact with HuggingFace)",
@@ -641,7 +683,32 @@ bool HFCheckpoint::read_config_json(const std::string& path) {
         return false;
     }
     if (cfg_.num_kv_heads <= 0) cfg_.num_kv_heads = cfg_.num_heads;
-    if (cfg_.intermediate_size <= 0) cfg_.intermediate_size = 4 * cfg_.hidden_size;
+    if (cfg_.intermediate_size <= 0) {
+        const i64 fallback = 4LL * cfg_.hidden_size;
+        GAI_CHECK(fallback <= std::numeric_limits<int>::max(),
+                  "[hf] fallback intermediate_size overflows int");
+        cfg_.intermediate_size = static_cast<int>(fallback);
+    }
+    GAI_CHECK(cfg_.max_seq_len > 0 && cfg_.num_kv_heads > 0 &&
+              cfg_.num_heads > 0 && cfg_.num_heads % cfg_.num_kv_heads == 0,
+              "[hf] invalid sequence length or attention head geometry");
+    if (cfg_.arch == ModelConfig::ArchGranite) {
+        GAI_CHECK(cfg_.num_experts > 0 && cfg_.moe_top_k > 0 &&
+                  cfg_.moe_top_k <= cfg_.num_experts &&
+                  cfg_.mamba_n_heads > 0 && cfg_.mamba_d_head > 0 &&
+                  cfg_.mamba_d_state > 0 && cfg_.mamba_n_groups > 0 &&
+                  cfg_.mamba_d_conv > 0 && cfg_.mamba_expand > 0 &&
+                  cfg_.mamba_chunk_size > 0,
+                  "[hf] invalid Granite Mamba/MoE geometry");
+        GAI_CHECK(cfg_.layer_types.size() == static_cast<size_t>(cfg_.num_layers),
+                  "[hf] Granite config requires one layer_types entry per layer");
+    }
+    GAI_CHECK(std::isfinite(cfg_.rope_theta) && cfg_.rope_theta > 0.0f &&
+              std::isfinite(cfg_.rms_eps) && cfg_.rms_eps > 0.0f &&
+              std::isfinite(cfg_.rope_scale) && cfg_.rope_scale >= 1.0f &&
+              std::isfinite(cfg_.rope_yarn_mscale) &&
+              std::isfinite(cfg_.moe_aux_scale),
+              "[hf] invalid numeric model configuration");
     return true;
 }
 
