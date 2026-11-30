@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cassert>
 #include <algorithm>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -676,6 +677,16 @@ void GGUFWriter::write() {
 }
 
 bool GGUFReader::open(const std::string& path) {
+    metadata_.clear();
+    tensor_infos_.clear();
+    tokenizer_tokens_.clear();
+    tokenizer_merges_.clear();
+    tokenizer_scores_.clear();
+    tokenizer_token_types_.clear();
+    file_size_ = 0;
+    data_start_ = 0;
+    path_.clear();
+
     std::ifstream f(path, std::ios::binary);
     if (!f.good()) return false;
 
@@ -708,18 +719,61 @@ bool GGUFReader::open(const std::string& path) {
     {
         auto it = metadata_.find("general.alignment");
         if (it != metadata_.end()) {
-            const auto& d = it->second.data;
+            const auto& value = it->second;
             uint64_t a = 0;
-            if (d.size() >= 8) memcpy(&a, d.data(), 8);
-            else if (d.size() >= 4) { uint32_t a32 = 0; memcpy(&a32, d.data(), 4); a = a32; }
-            if (a >= 16 && a <= 4096 && (a & (a - 1)) == 0) alignment = a;
-            else log_warn("gguf_format: ignoring invalid general.alignment value");
+            bool typed_value = false;
+            if (value.type == GGUFType::UINT64 && value.data.size() == 8) {
+                memcpy(&a, value.data.data(), 8);
+                typed_value = true;
+            } else if (value.type == GGUFType::UINT32 && value.data.size() == 4) {
+                uint32_t a32 = 0;
+                memcpy(&a32, value.data.data(), 4);
+                a = a32;
+                typed_value = true;
+            }
+            if (typed_value && a >= 16 && a <= 4096 && (a & (a - 1)) == 0)
+                alignment = a;
+            else
+                log_warn("gguf_format: ignoring invalid or wrongly typed general.alignment value");
         }
     }
     const auto end_info = f.tellg();
     if (end_info == std::istream::pos_type(-1)) return false;
-    data_start_ = align_up(static_cast<uint64_t>(end_info), alignment);
+    const uint64_t header_end = static_cast<uint64_t>(end_info);
+    if (header_end > (std::numeric_limits<uint64_t>::max)() - (alignment - 1))
+        return false;
+    data_start_ = align_up(header_end, alignment);
     if (data_start_ > file_size_) return false;
+
+    struct TensorRange {
+        uint64_t begin;
+        uint64_t end;
+        std::string name;
+    };
+    std::vector<TensorRange> ranges;
+    ranges.reserve(tensor_infos_.size());
+    const uint64_t data_bytes = file_size_ - data_start_;
+    for (const auto& ti : tensor_infos_) {
+        if ((ti.offset & (alignment - 1)) != 0 ||
+            ti.offset > data_bytes || ti.nbytes > data_bytes - ti.offset) {
+            log_error("gguf_format: tensor offset/alignment/range is invalid for " + ti.name);
+            return false;
+        }
+        ranges.push_back({ti.offset, ti.offset + ti.nbytes, ti.name});
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const TensorRange& a, const TensorRange& b) {
+                  return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+              });
+    uint64_t previous_end = 0;
+    for (const TensorRange& r : ranges) {
+        if (r.begin < previous_end) {
+            log_error("gguf_format: overlapping tensor data ranges at " + r.name);
+            return false;
+        }
+        previous_end = r.end;
+    }
+
     path_ = path;
     return true;
 }
@@ -745,6 +799,10 @@ bool GGUFReader::read_metadata(std::istream& is, uint64_t count) {
     for (uint64_t i = 0; i < count; ++i) {
         std::string key;
         if (!read_string(is, key)) return false;
+        if (metadata_.find(key) != metadata_.end()) {
+            log_error("gguf_format: duplicate metadata key '" + key + "'");
+            return false;
+        }
         uint32_t type_u32 = 0;
         if (!read_pod(is, type_u32)) return false;
         GGUFType type = static_cast<GGUFType>(type_u32);
@@ -847,7 +905,7 @@ bool GGUFReader::read_metadata(std::istream& is, uint64_t count) {
                          " for key '" + key + "'");
                 return false;
         }
-        metadata_[key] = std::move(val);
+        if (!metadata_.emplace(key, std::move(val)).second) return false;
     }
     return true;
 }
@@ -855,9 +913,15 @@ bool GGUFReader::read_metadata(std::istream& is, uint64_t count) {
 bool GGUFReader::read_tensor_info(std::istream& is, uint64_t count) {
     tensor_infos_.clear();
     tensor_infos_.reserve(static_cast<size_t>(count));
+    std::unordered_set<std::string> seen_names;
+    seen_names.reserve(static_cast<size_t>(count));
     for (uint64_t i = 0; i < count; ++i) {
         GGUFTensorInfo ti;
         if (!read_string(is, ti.name)) return false;
+        if (ti.name.empty() || !seen_names.insert(ti.name).second) {
+            log_error("gguf_format: empty or duplicate tensor name '" + ti.name + "'");
+            return false;
+        }
         uint32_t ndims = 0;
         if (!read_pod(is, ndims) || ndims > 8) return false;
         ti.dimensions.resize(ndims);
@@ -893,7 +957,12 @@ bool GGUFReader::read_tensor_info(std::istream& is, uint64_t count) {
                              ti.name.c_str(), static_cast<uint32_t>(ti.type)));
             return false;
         }
-        ti.nbytes = static_cast<uint64_t>((numel + block - 1) / block) * type_size;
+        const uint64_t blocks = (numel + block - 1) / block;
+        if (blocks > (std::numeric_limits<uint64_t>::max)() / type_size) {
+            log_error("gguf_format: tensor byte-size overflow for " + ti.name);
+            return false;
+        }
+        ti.nbytes = blocks * type_size;
         tensor_infos_.push_back(std::move(ti));
     }
     return true;

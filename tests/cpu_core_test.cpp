@@ -1,4 +1,5 @@
 #include "core/tensor.h"
+#include "format/gguf_codec.h"
 #include "quantization/quantize.h"
 #include "quantization/quant_train.h"
 #include "projector/image_video_loader.h"
@@ -170,6 +171,49 @@ int main() {
             "truncated P5 raster should be rejected");
     std::filesystem::remove_all(ppm_dir, fs_ec);
 
-    std::puts("cpu_core_test: quantization and P5/P6 image decoding passed");
+    const std::filesystem::path gguf_dir =
+        std::filesystem::temp_directory_path() / "ghassan_gguf_reader_reuse";
+    fs_ec.clear();
+    std::filesystem::create_directories(gguf_dir, fs_ec);
+    require(!fs_ec, "could not create GGUF regression directory");
+    const auto first_gguf = gguf_dir / "first.gguf";
+    const auto second_gguf = gguf_dir / "second.gguf";
+    {
+        Tensor weight({1}, DType::F32, Device::CPU);
+        require(weight.defined(), "could not allocate GGUF test tensor");
+        weight.f32()[0] = 1.25f;
+        GGUFWriter writer(first_gguf.string());
+        writer.add_custom_metadata("test.only_first", static_cast<uint64_t>(17));
+        writer.set_tokenizer_tokens(std::vector<std::string>{"<unk>"});
+        writer.add_tensor("first.weight", weight, GGMLType::F32);
+        writer.write();
+    }
+    {
+        Tensor weight({1}, DType::F32, Device::CPU);
+        require(weight.defined(), "could not allocate second GGUF test tensor");
+        weight.f32()[0] = -0.5f;
+        GGUFWriter writer(second_gguf.string());
+        writer.add_custom_metadata("test.only_second", static_cast<uint64_t>(29));
+        writer.add_tensor("second.weight", weight, GGMLType::F32);
+        writer.write();
+    }
+    GGUFReader reused_reader;
+    require(reused_reader.open(first_gguf.string()),
+            "first GGUF open failed");
+    require(reused_reader.get_uint("test.only_first", 0) == 17 &&
+            reused_reader.has_tokenizer() &&
+            reused_reader.find_tensor("first.weight") != nullptr,
+            "first GGUF metadata/tensor state was not loaded");
+    require(reused_reader.open(second_gguf.string()),
+            "reusing GGUFReader for second file failed");
+    require(reused_reader.get_uint("test.only_first", 0) == 0 &&
+            reused_reader.get_uint("test.only_second", 0) == 29 &&
+            !reused_reader.has_tokenizer() &&
+            reused_reader.find_tensor("first.weight") == nullptr &&
+            reused_reader.find_tensor("second.weight") != nullptr,
+            "GGUFReader leaked metadata, tokenizer or tensor state between files");
+    std::filesystem::remove_all(gguf_dir, fs_ec);
+
+    std::puts("cpu_core_test: quantization, image decoding and GGUF reader reuse passed");
     return 0;
 }

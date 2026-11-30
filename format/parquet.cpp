@@ -430,6 +430,7 @@ static void parse_row_group(thrift::Reader& r, RowGroupMeta& rg) {
 }
 
 static bool parse_file_metadata(const uint8_t* data, size_t size, FileMeta& meta, std::string* err) {
+
     try {
         thrift::Reader r(data, size);
         int16_t last_id = 0, f_id = 0;
@@ -468,6 +469,51 @@ static bool parse_file_metadata(const uint8_t* data, size_t size, FileMeta& meta
         if (err) *err = "Parquet metadata parse error: " + std::string(e.what());
         return false;
     }
+}
+
+static bool validate_flat_scalar_schema(const FileMeta& meta, std::string* err) {
+    if (meta.schema.empty()) {
+        if (err) *err = "Parquet schema is empty";
+        return false;
+    }
+    std::unordered_map<std::string, bool> names;
+    names.reserve(meta.schema.size());
+    for (const ParquetColumnInfo& col : meta.schema) {
+        if (col.name.empty() || col.physical_type == ParquetPhysicalType::UNKNOWN) {
+            if (err) *err = "Nested Parquet group schemas are not supported by the native scalar reader";
+            return false;
+        }
+        if (col.repetition == ParquetRepetition::REPEATED) {
+            if (err) *err = "Repeated/list Parquet columns are not supported: " + col.name;
+            return false;
+        }
+        if (col.repetition != ParquetRepetition::REQUIRED &&
+            col.repetition != ParquetRepetition::OPTIONAL) {
+            if (err) *err = "Invalid Parquet repetition for column: " + col.name;
+            return false;
+        }
+        if (col.physical_type == ParquetPhysicalType::INT96) {
+            if (err) *err = "Parquet INT96 columns are not supported: " + col.name;
+            return false;
+        }
+        if (!names.emplace(col.name, true).second) {
+            if (err) *err = "Duplicate Parquet schema column name: " + col.name;
+            return false;
+        }
+    }
+    for (const RowGroupMeta& rg : meta.row_groups) {
+        if (rg.num_rows < 0) {
+            if (err) *err = "Negative Parquet row-group row count";
+            return false;
+        }
+        for (const ColumnChunkMeta& col : rg.columns) {
+            if (names.find(col.column_name) == names.end()) {
+                if (err) *err = "Parquet column path is not a supported flat schema leaf: " + col.column_name;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 struct PageHeaderInfo {
@@ -672,7 +718,8 @@ bool ParquetReader::inspect(const std::string& path, ParquetSchema& schema, std:
     }
 
     FileMeta meta;
-    if (!parse_file_metadata(footer.data(), footer.size(), meta, err)) {
+    if (!parse_file_metadata(footer.data(), footer.size(), meta, err) ||
+        !validate_flat_scalar_schema(meta, err)) {
         return false;
     }
 
@@ -716,7 +763,8 @@ bool ParquetReader::read_rows(const std::string& path,
     }
 
     FileMeta meta;
-    if (!parse_file_metadata(footer.data(), footer.size(), meta, err)) return false;
+    if (!parse_file_metadata(footer.data(), footer.size(), meta, err) ||
+        !validate_flat_scalar_schema(meta, err)) return false;
 
     std::unordered_map<std::string, ParquetColumnInfo> schema_map;
     for (const auto& col : meta.schema) {
