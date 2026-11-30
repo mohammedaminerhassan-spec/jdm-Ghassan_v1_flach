@@ -1042,8 +1042,13 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
     Tokenizer::Stream stream(tok_);
     Timer t;
 
-    std::string tail;
+    struct PendingStreamPiece {
+        std::string text;
+        i32 token_id = -1;
+    };
+    std::vector<PendingStreamPiece> pending_stream;
     bool cancelled = false;
+    bool stop_string_hit = false;
     const int limit = cfg.max_new_tokens;
     const int V = model_.config().vocab_size;
     Device dev = model_.device();
@@ -1054,9 +1059,95 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
                       ? sc.top_k
                       : 0;
 
-    size_t tail_cap = 256;
-    for (const auto& s : cfg.stop_strings)
-        tail_cap = std::max(tail_cap, s.size());
+    GAI_CHECK(cfg.stop_strings.size() <= 32,
+              "GenerationConfig supports at most 32 stop strings");
+    size_t max_stop_len = 0;
+    for (const auto& s : cfg.stop_strings) {
+        GAI_CHECK(s.size() <= 256,
+                  "GenerationConfig stop strings are limited to 256 bytes");
+        max_stop_len = std::max(max_stop_len, s.size());
+    }
+
+    auto pending_text = [&]() {
+        std::string text;
+        size_t bytes = 0;
+        for (const auto& part : pending_stream) {
+            GAI_CHECK(part.text.size() <=
+                      (std::numeric_limits<size_t>::max)() - bytes,
+                      "generate: pending stream size overflow");
+            bytes += part.text.size();
+        }
+        text.reserve(bytes);
+        for (const auto& part : pending_stream) text += part.text;
+        return text;
+    };
+
+    auto emit_pending = [&](size_t chars) -> bool {
+        size_t remaining = chars;
+        size_t index = 0;
+        while (remaining > 0 && index < pending_stream.size()) {
+            PendingStreamPiece& part = pending_stream[index];
+            const size_t count = std::min(remaining, part.text.size());
+            if (count > 0 && on_token) {
+                const std::string chunk = part.text.substr(0, count);
+                if (!on_token(chunk, part.token_id)) {
+                    cancelled = true;
+                    return false;
+                }
+            }
+            part.text.erase(0, count);
+            remaining -= count;
+            if (part.text.empty()) {
+                pending_stream.erase(pending_stream.begin() +
+                                     static_cast<std::ptrdiff_t>(index));
+            } else {
+                ++index;
+            }
+        }
+        GAI_CHECK(remaining == 0,
+                  "generate: pending stream prefix length exceeds buffered text");
+        return true;
+    };
+
+    // Hold the longest suffix that could still become a stop string. This
+    // prevents leaking the prefix of a multi-token stop marker to stream users.
+    auto process_pending = [&](bool final_flush) -> bool {
+        const std::string buffered = pending_text();
+        size_t first_stop = std::string::npos;
+        for (const auto& stop : cfg.stop_strings) {
+            if (stop.empty()) continue;
+            const size_t found = buffered.find(stop);
+            if (found != std::string::npos &&
+                (first_stop == std::string::npos || found < first_stop))
+                first_stop = found;
+        }
+        if (first_stop != std::string::npos) {
+            if (!emit_pending(first_stop)) return false;
+            stop_string_hit = true;
+            return false;
+        }
+        if (final_flush || max_stop_len == 0) {
+            const bool ok = emit_pending(buffered.size());
+            return ok;
+        }
+
+        size_t held_suffix = 0;
+        for (const auto& stop : cfg.stop_strings) {
+            if (stop.size() < 2) continue;
+            size_t candidate = std::min(stop.size() - 1, buffered.size());
+            candidate = std::min(candidate, max_stop_len - 1);
+            while (candidate > held_suffix) {
+                const size_t start = buffered.size() - candidate;
+                if (buffered.compare(start, candidate, stop, 0, candidate) == 0) {
+                    held_suffix = candidate;
+                    break;
+                }
+                --candidate;
+            }
+        }
+        return emit_pending(buffered.size() - held_suffix);
+    };
+
     auto use_fast_for = [&](int hist_size) {
         const int w = sc.repetition_window > 0 ? sc.repetition_window : hist_size;
 
@@ -1102,25 +1193,15 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         if (is_stop) break;
 
         std::string piece = stream.push(next);
-        tail += piece;
-        if (tail.size() > tail_cap) tail.erase(0, tail.size() - tail_cap);
-        bool hit = false;
-        for (const auto& s : cfg.stop_strings) {
-            if (!s.empty() && tail.size() >= s.size() &&
-                tail.compare(tail.size() - s.size(), s.size(), s) == 0) { hit = true; break; }
+        if (!piece.empty())
+            pending_stream.push_back(PendingStreamPiece{std::move(piece), next});
+        if (!process_pending(false)) {
+            if (stop_string_hit || cancelled) break;
         }
-        if (hit) break;
 
         // Honour cancellation BEFORE committing the token to any Generator
-        // state. Previously the token was appended to `out`/`history_` and
-        // counted in stats, but decode_step()/absolute_pos_ were skipped, so a
-        // subsequent generate() on the same Generator ran with a KV cache one
-        // token behind its history (silent continuation corruption).
-        if (!piece.empty() && on_token && !on_token(piece, next)) {
-            cancelled = true;
-            break;
-        }
-
+        // state. The callback sees only text that cannot be part of a stop
+        // marker; any held suffix remains private until it becomes safe.
         out.push_back(next);
         push_history(next);
         ++stats_.new_tokens;
@@ -1132,10 +1213,14 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         ++absolute_pos_;
     }
 
-    std::string rest = stream.flush();
-    // After an explicit cancel the consumer is done: do not push a final
-    // replacement-character fragment at it.
-    if (!rest.empty() && on_token && !cancelled) on_token(rest, -1);
+    // A stop marker may span the tokenizer's final buffered UTF-8 bytes.
+    // Never flush buffered marker-prefix text after a confirmed stop or cancel.
+    if (!cancelled && !stop_string_hit) {
+        std::string rest = stream.flush();
+        if (!rest.empty())
+            pending_stream.push_back(PendingStreamPiece{std::move(rest), -1});
+        process_pending(true);
+    }
 
     if (saw_fast && dev == Device::CUDA && static_cast<int>(logits_host_.size()) == V) {
         device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,
