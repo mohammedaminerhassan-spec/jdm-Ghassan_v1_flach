@@ -210,8 +210,12 @@ int main() {
         }
         auto objective = [&]() {
             Tensor y({B * T * H * HD}, DType::F32, Device::CPU);
+            Tensor p({B * H * T * T}, DType::F32, Device::CPU);
+            // Match the training path: materialized probabilities are required
+            // by the backward pass; the no-probability path is a separate
+            // online-softmax inference/eval implementation.
             ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
-                                      y.f32(), nullptr, B, T, H, KV, HD, scale, 2,
+                                      y.f32(), p.f32(), B, T, H, KV, HD, scale, 2,
                                       segments);
             long double sum = 0.0L;
             for (i64 i = 0; i < y.numel(); ++i)
