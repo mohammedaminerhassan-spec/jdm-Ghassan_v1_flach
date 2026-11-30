@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <limits>
+#include <cstdint>
 
 #if defined(_WIN32) || defined(_MSC_VER)
 #include <windows.h>
@@ -138,79 +140,122 @@ static double probe_video_duration_seconds(const std::string& path) {
 } 
 
 bool load_ppm_raw(const std::string& path, float* out, int C, int H, int W) {
+    if (!out || (C != 1 && C != 3) || H <= 0 || W <= 0) return false;
+
+    const uint64_t pixels = static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
+    if (pixels == 0 || pixels > (512ull << 20) / (3ull * sizeof(float)))
+        return false;
+
     std::ifstream f(path, std::ios::binary);
     if (!f.good()) return false;
 
-    auto skip_ws = [&]() {
+    char magic[2]{};
+    if (!f.read(magic, sizeof(magic))) return false;
+    const bool color = magic[0] == 'P' && magic[1] == '6';
+    const bool gray = magic[0] == 'P' && magic[1] == '5';
+    if (!color && !gray) return false;
+
+    auto skip_header_space = [&]() -> bool {
         while (true) {
             const int c = f.peek();
+            if (c == EOF) return false;
             if (c == '#') {
-                std::string junk;
-                std::getline(f, junk);
+                std::string comment;
+                std::getline(f, comment);
+                if (!f.good() && !f.eof()) return false;
                 continue;
             }
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { f.get(); continue; }
-            break;
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                c == '\f' || c == '\v') {
+                f.get();
+                continue;
+            }
+            return true;
         }
     };
-    auto read_int = [&](int& v) {
-        skip_ws();
-        std::string s;
+
+    auto read_header_int = [&](int& value) -> bool {
+        if (!skip_header_space()) return false;
+        uint64_t parsed = 0;
+        bool have_digit = false;
         while (true) {
             const int c = f.peek();
             if (c < '0' || c > '9') break;
-            s.push_back(static_cast<char>(f.get()));
+            have_digit = true;
+            f.get();
+            const uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (parsed > (static_cast<uint64_t>(std::numeric_limits<int>::max()) - digit) / 10)
+                return false;
+            parsed = parsed * 10 + digit;
         }
-        if (s.empty()) return false;
-        v = std::atoi(s.c_str());
+        if (!have_digit) return false;
+        value = static_cast<int>(parsed);
         return true;
     };
 
-    char magic[3] = {0, 0, 0};
-    f.read(magic, 2);
-    if (magic[0] != 'P') return false;
-    const bool color = (magic[1] == '6');
-    if (!color && magic[1] != '5') return false;
+    int width = 0, height = 0, max_value = 0;
+    if (!read_header_int(width) || !read_header_int(height) ||
+        !read_header_int(max_value))
+        return false;
+    if (width != W || height != H || max_value <= 0 || max_value > 65535)
+        return false;
 
-    int w = 0, h = 0, maxv = 0;
-    if (!read_int(w) || !read_int(h) || !read_int(maxv)) return false;
-    if (w != W || h != H || maxv <= 0) return false;
+    // The binary raster starts after exactly one mandatory header delimiter.
+    // Do not skip arbitrary whitespace here: 0x0A/0x20 can be valid pixel bytes.
+    const int delimiter = f.get();
+    if (delimiter == EOF ||
+        !(delimiter == ' ' || delimiter == '\t' || delimiter == '\n' ||
+          delimiter == '\r' || delimiter == '\f' || delimiter == '\v'))
+        return false;
+    if (delimiter == '\r' && f.peek() == '\n') f.get();
 
-    {
-        const int c = f.get();
-        if (c == '\r' && f.peek() == '\n') f.get();
-        else if (c < 0) return false;
-    }
+    const uint64_t source_channels = color ? 3ull : 1ull;
+    const uint64_t sample_count = pixels * source_channels;
+    const uint64_t bytes_per_sample = max_value < 256 ? 1ull : 2ull;
+    if (sample_count > (512ull << 20) / bytes_per_sample) return false;
+    const size_t raster_bytes = static_cast<size_t>(sample_count * bytes_per_sample);
+    std::vector<uint8_t> raster(raster_bytes);
+    if (!f.read(reinterpret_cast<char*>(raster.data()),
+                static_cast<std::streamsize>(raster.size())))
+        return false;
 
-    const int src_channels = color ? 3 : 1;
-    const float scale = 1.0f / static_cast<float>(maxv);
-
-    auto store = [&](int x, int y, int c, float v) {
-        const size_t base = static_cast<size_t>(y) * W + x;
-        if (src_channels == 3) {
-            out[static_cast<size_t>(c) * H * W + base] = v;
+    auto sample_at = [&](uint64_t sample_index, uint32_t& value) -> bool {
+        if (bytes_per_sample == 1) {
+            value = raster[static_cast<size_t>(sample_index)];
         } else {
-            for (int cc = 0; cc < C; ++cc) out[static_cast<size_t>(cc) * H * W + base] = v;
+            const size_t offset = static_cast<size_t>(sample_index * 2ull);
+            value = (static_cast<uint32_t>(raster[offset]) << 8) |
+                    static_cast<uint32_t>(raster[offset + 1]);
         }
+        return value <= static_cast<uint32_t>(max_value);
     };
 
-    if (magic[1] == '6') {
-        for (int y = 0; y < H; ++y) {
-            for (int x = 0; x < W; ++x) {
-                for (int c = 0; c < 3; ++c) {
-                    const int v = f.get();
-                    if (v < 0) return false;
-                    store(x, y, c, static_cast<float>(v) * scale);
-                }
+    const float inv_max = 1.0f / static_cast<float>(max_value);
+    if (color) {
+        for (uint64_t p = 0; p < pixels; ++p) {
+            uint32_t r = 0, g = 0, b = 0;
+            if (!sample_at(p * 3ull, r) ||
+                !sample_at(p * 3ull + 1ull, g) ||
+                !sample_at(p * 3ull + 2ull, b))
+                return false;
+            if (C == 3) {
+                out[p] = static_cast<float>(r) * inv_max;
+                out[pixels + p] = static_cast<float>(g) * inv_max;
+                out[2ull * pixels + p] = static_cast<float>(b) * inv_max;
+            } else {
+                const float luminance = 0.299f * static_cast<float>(r) +
+                                        0.587f * static_cast<float>(g) +
+                                        0.114f * static_cast<float>(b);
+                out[p] = luminance * inv_max;
             }
         }
     } else {
-        for (int y = 0; y < H; ++y) {
-            for (int x = 0; x < W; ++x) {
-                int v = 0;
-                if (!read_int(v)) return false;
-                store(x, y, 0, static_cast<float>(v) * scale);
-            }
+        for (uint64_t p = 0; p < pixels; ++p) {
+            uint32_t gray_value = 0;
+            if (!sample_at(p, gray_value)) return false;
+            const float value = static_cast<float>(gray_value) * inv_max;
+            for (int channel = 0; channel < C; ++channel)
+                out[static_cast<uint64_t>(channel) * pixels + p] = value;
         }
     }
     return true;
@@ -354,7 +399,11 @@ ImageBuffer load_image_from_memory(const uint8_t* data, size_t len, int target_w
     buf.width = target_w;
     buf.height = target_h;
     buf.channels = 3;
-    if (!data || len == 0 || target_w <= 0 || target_h <= 0) return buf;
+    if (!data || len == 0 || len > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        target_w <= 0 || target_h <= 0)
+        return buf;
+    const uint64_t pixels = static_cast<uint64_t>(target_w) * static_cast<uint64_t>(target_h);
+    if (pixels == 0 || pixels > (512ull << 20) / (3ull * sizeof(float))) return buf;
 
     int w = 0, h = 0, comp = 0;
     stbi_uc* raw_rgb = stbi_load_from_memory(data, static_cast<int>(len), &w, &h, &comp, 3);
@@ -362,9 +411,14 @@ ImageBuffer load_image_from_memory(const uint8_t* data, size_t len, int target_w
         return buf;
     }
 
-    buf.chw_data.assign(static_cast<size_t>(3) * target_w * target_h, 0.0f);
-    resize_bilinear_rgb(raw_rgb, w, h, buf.chw_data.data(), target_w, target_h, keep_aspect_ratio);
+    buf.chw_data.assign(static_cast<size_t>(pixels) * 3ull, 0.0f);
+    const bool resized = resize_bilinear_rgb(raw_rgb, w, h, buf.chw_data.data(),
+                                              target_w, target_h, keep_aspect_ratio);
     stbi_image_free(raw_rgb);
+    if (!resized) {
+        buf.chw_data.clear();
+        return buf;
+    }
     buf.valid = true;
     return buf;
 }
@@ -375,14 +429,22 @@ ImageBuffer load_image_any(const std::string& path, int target_w, int target_h,
     buf.width = target_w;
     buf.height = target_h;
     buf.channels = 3;
-    buf.chw_data.assign(static_cast<size_t>(3) * target_w * target_h, 0.0f);
+    if (target_w <= 0 || target_h <= 0) return buf;
+    const uint64_t pixels = static_cast<uint64_t>(target_w) * static_cast<uint64_t>(target_h);
+    if (pixels == 0 || pixels > (512ull << 20) / (3ull * sizeof(float))) return buf;
+    buf.chw_data.assign(static_cast<size_t>(pixels) * 3ull, 0.0f);
 
     int w = 0, h = 0, comp = 0;
     stbi_uc* raw_rgb = stbi_load(path.c_str(), &w, &h, &comp, 3);
     if (raw_rgb) {
-        resize_bilinear_rgb(raw_rgb, w, h, buf.chw_data.data(), target_w, target_h, keep_aspect_ratio);
+        const bool resized = resize_bilinear_rgb(raw_rgb, w, h, buf.chw_data.data(),
+                                                  target_w, target_h, keep_aspect_ratio);
         stbi_image_free(raw_rgb);
-        buf.valid = true;
+        if (resized) {
+            buf.valid = true;
+            return buf;
+        }
+        buf.chw_data.clear();
         return buf;
     }
 
@@ -400,7 +462,7 @@ ImageBuffer load_image_any(const std::string& path, int target_w, int target_h,
                                         "-f", "rawvideo",
                                         "-pix_fmt", "rgb24", "-"}, ffmpeg_rgb);
 
-    const size_t raw_bytes = static_cast<size_t>(target_w) * target_h * 3;
+    const size_t raw_bytes = static_cast<size_t>(pixels) * 3ull;
     if (!ffmpeg_ok || ffmpeg_rgb.size() < raw_bytes) {
         log_warn(strfmt("[vision] ffmpeg could not decode %s (%zu of %zu bytes)",
                         path.c_str(), ffmpeg_rgb.size(), raw_bytes));
@@ -434,7 +496,17 @@ VideoBuffer load_video_any(const std::string& path, int max_frames, int target_w
     vbuf.height = target_h;
     vbuf.channels = 3;
 
-    if (max_frames <= 0 || target_w <= 0 || target_h <= 0) return vbuf;
+    if (max_frames <= 0 || max_frames > 4096 ||
+        target_w <= 0 || target_h <= 0)
+        return vbuf;
+    const uint64_t frame_pixels = static_cast<uint64_t>(target_w) *
+                                  static_cast<uint64_t>(target_h);
+    constexpr uint64_t kMaxVideoBytes = 512ull << 20;
+    if (frame_pixels == 0 ||
+        frame_pixels > kMaxVideoBytes / (3ull * sizeof(float)) ||
+        static_cast<uint64_t>(max_frames) >
+            kMaxVideoBytes / (frame_pixels * 3ull))
+        return vbuf;
 
     const double duration = probe_video_duration_seconds(path);
     std::vector<std::string> args{"ffmpeg", "-v", "error"};
@@ -452,7 +524,7 @@ VideoBuffer load_video_any(const std::string& path, int max_frames, int target_w
         // Decode at a duration-aware rate and hard-cap output frames in ffmpeg.
         // If ffprobe is unavailable, preserve a bounded 2 FPS fallback.
         const double fps = duration > 0.0
-            ? static_cast<double>(max_frames) / duration
+            ? std::clamp(static_cast<double>(max_frames) / duration, 0.001, 240.0)
             : 2.0;
         vf_filter = keep_aspect_ratio
             ? strfmt("fps=%.10g,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=gray",
