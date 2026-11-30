@@ -133,6 +133,7 @@ private:
     };
     std::vector<MambaState> mamba_states_;
     bool mamba_states_ready_ = false;
+    bool last_stop_string_hit_ = false;
 
     Tensor mamba_proj_dev_;
     Tensor mamba_norm_dev_;
