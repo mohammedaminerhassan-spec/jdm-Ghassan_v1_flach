@@ -1420,6 +1420,11 @@ void Model::init_weights(u64 seed) {
         float* w = p.w.f32();
         for (i64 i = 0; i < p.w.numel(); ++i) w[i] = 1.0f;
     };
+    auto fill_zeros = [&](Parameter& p) {
+        if (!p.w.defined()) return;
+        float* w = p.w.f32();
+        std::fill(w, w + p.w.numel(), 0.0f);
+    };
 
     fill_normal(tok_emb_, std_base);
     if (!cfg_.tie_embeddings) fill_normal(lm_head_, std_base);
@@ -1434,7 +1439,7 @@ void Model::init_weights(u64 seed) {
             fill_normal(L.mamba_in_proj, std_base);
             fill_normal(L.mamba_out_proj, std_res);
             fill_normal(L.mamba_conv_w, std_base);
-            if (L.mamba_conv_b.w.defined()) fill_ones(L.mamba_conv_b);
+            if (L.mamba_conv_b.w.defined()) fill_zeros(L.mamba_conv_b);
             if (L.mamba_norm.w.defined()) fill_ones(L.mamba_norm);
             if (L.mamba_A_log.w.defined()) {
                 for (i64 i = 0; i < L.mamba_A_log.w.numel(); ++i)
@@ -2071,62 +2076,108 @@ Model::MemoryPlan Model::plan_memory(const ModelConfig& cfg, int B, int T,
 }
 
 Model::WorkspacePlan Model::workspace_plan(const ModelConfig& cfg, int B, int T) {
-    const u64 cap = (1ull << 40);
-    auto sat = [&](u64 v) -> u64 { return v > cap ? cap : v; };
-    const u64 N   = static_cast<u64>(B) * static_cast<u64>(T);
-    const u64 NK  = N * static_cast<u64>(cfg.moe_top_k > 0 ? cfg.moe_top_k : 1);
-    const u64 d   = static_cast<u64>(cfg.hidden_size);
-    const u64 V   = static_cast<u64>(cfg.vocab_size);
-    const u64 E   = static_cast<u64>(cfg.moe_expert_dim);
-    const u64 ne  = static_cast<u64>(cfg.num_experts);
+    const u64 cap = std::min<u64>(1ull << 40,
+        static_cast<u64>((std::numeric_limits<size_t>::max)()));
+    auto add = [&](u64 a, u64 b) -> u64 {
+        if (a >= cap || b >= cap || a > cap - b) return cap;
+        return a + b;
+    };
+    auto mul = [&](u64 a, u64 b) -> u64 {
+        if (a == 0 || b == 0) return 0;
+        if (a >= cap || b >= cap || a > cap / b) return cap;
+        return a * b;
+    };
+    const u64 N   = mul(static_cast<u64>(std::max(B, 0)),
+                        static_cast<u64>(std::max(T, 0)));
+    const u64 NK  = mul(N, static_cast<u64>(std::max(cfg.moe_top_k, 1)));
+    const u64 d   = static_cast<u64>(std::max(cfg.hidden_size, 0));
+    const u64 V   = static_cast<u64>(std::max(cfg.vocab_size, 0));
+    const u64 E   = static_cast<u64>(std::max(cfg.moe_expert_dim, 0));
+    const u64 ne  = static_cast<u64>(std::max(cfg.num_experts, 0));
 
     WorkspacePlan p;
-    const u64 gemm_conv = sat(2 * sat(N * d + d * V));
-    const u64 sce = sat(N + 260);
-    p.gemm_bytes = static_cast<size_t>(sat(2 * sat(gemm_conv + sce)));
+    const u64 nd = mul(N, d);
+    const u64 dv = mul(d, V);
+    const u64 gemm_conv = mul(2, add(nd, dv));
+    const u64 sce = add(N, 260);
+    p.gemm_bytes = static_cast<size_t>(mul(2, add(gemm_conv, sce)));
     if (cfg.use_moe) {
-        const u64 fwd = sat(N * ne + 2 * NK + 3 * NK * E + NK * d);
-        const u64 bwd = sat(6 * N * E + NK + 4 * NK * E + 2 * NK * d + NK + N * ne);
-        const u64 peak_floats = fwd > bwd ? fwd : bwd;
-        p.moe_bytes = static_cast<size_t>(sat(4 * peak_floats + (16ull << 20)));
+        u64 fwd = add(mul(N, ne), mul(2, NK));
+        fwd = add(fwd, mul(mul(3, NK), E));
+        fwd = add(fwd, mul(NK, d));
+
+        u64 bwd = add(mul(mul(6, N), E), NK);
+        bwd = add(bwd, mul(mul(4, NK), E));
+        bwd = add(bwd, mul(mul(2, NK), d));
+        bwd = add(bwd, NK);
+        bwd = add(bwd, mul(N, ne));
+        const u64 peak_floats = std::max(fwd, bwd);
+        p.moe_bytes = static_cast<size_t>(add(mul(4, peak_floats), 16ull << 20));
     }
     if (cfg.arch == ModelConfig::ArchGranite) {
-        const u64 d_inner = static_cast<u64>(cfg.mamba_expand) * d;
-        const u64 conv_dim = d_inner + 2ull * static_cast<u64>(cfg.mamba_n_groups) * static_cast<u64>(cfg.mamba_d_state);
-        const u64 proj_size = d_inner + conv_dim + static_cast<u64>(cfg.mamba_n_heads);
-        const u64 floats = sat(N * sat(2 * proj_size + 4 * conv_dim + 5 * d_inner + cfg.mamba_n_heads));
-        p.mamba_bytes = static_cast<size_t>(sat(4 * floats + (32ull << 20)));
+        const u64 d_inner = mul(static_cast<u64>(std::max(cfg.mamba_expand, 0)), d);
+        const u64 state_groups = mul(mul(2, static_cast<u64>(std::max(cfg.mamba_n_groups, 0))),
+                                     static_cast<u64>(std::max(cfg.mamba_d_state, 0)));
+        const u64 conv_dim = add(d_inner, state_groups);
+        const u64 proj_size = add(add(d_inner, conv_dim),
+                                  static_cast<u64>(std::max(cfg.mamba_n_heads, 0)));
+        u64 per_token = add(mul(2, proj_size), mul(4, conv_dim));
+        per_token = add(per_token, mul(5, d_inner));
+        per_token = add(per_token, static_cast<u64>(std::max(cfg.mamba_n_heads, 0)));
+        const u64 floats = mul(N, per_token);
+        p.mamba_bytes = static_cast<size_t>(add(mul(4, floats), 32ull << 20));
     }
     return p;
 }
 
 size_t Model::mamba_state_bytes(const ModelConfig& cfg, int batch) {
     if (cfg.arch != ModelConfig::ArchGranite || batch <= 0) return 0;
-    int mamba_layers = 0;
+    const u64 cap = std::min<u64>(1ull << 40,
+        static_cast<u64>((std::numeric_limits<size_t>::max)()));
+    auto add = [&](u64 a, u64 b) -> u64 {
+        if (a >= cap || b >= cap || a > cap - b) return cap;
+        return a + b;
+    };
+    auto mul = [&](u64 a, u64 b) -> u64 {
+        if (a == 0 || b == 0) return 0;
+        if (a >= cap || b >= cap || a > cap / b) return cap;
+        return a * b;
+    };
+    u64 mamba_layers = 0;
     for (int k : cfg.layer_types) if (k == 0) ++mamba_layers;
     if (mamba_layers == 0) return 0;
-    const u64 ssm = static_cast<u64>(batch) *
-                    static_cast<u64>(cfg.mamba_n_heads) *
-                    static_cast<u64>(cfg.mamba_d_head) *
-                    static_cast<u64>(cfg.mamba_d_state);
-    const u64 conv_dim = static_cast<u64>(cfg.mamba_expand) *
-                         static_cast<u64>(cfg.hidden_size) +
-                         2ull * static_cast<u64>(cfg.mamba_n_groups) *
-                         static_cast<u64>(cfg.mamba_d_state);
-    const u64 win = cfg.mamba_d_conv > 1 ? static_cast<u64>(cfg.mamba_d_conv) - 1 : 0;
-    const u64 conv = static_cast<u64>(batch) * conv_dim * win;
-    return static_cast<size_t>(static_cast<u64>(mamba_layers) * (ssm + conv) * 4ull);
+    u64 ssm = mul(static_cast<u64>(batch), static_cast<u64>(std::max(cfg.mamba_n_heads, 0)));
+    ssm = mul(ssm, static_cast<u64>(std::max(cfg.mamba_d_head, 0)));
+    ssm = mul(ssm, static_cast<u64>(std::max(cfg.mamba_d_state, 0)));
+    const u64 inner = mul(static_cast<u64>(std::max(cfg.mamba_expand, 0)),
+                          static_cast<u64>(std::max(cfg.hidden_size, 0)));
+    const u64 group_state = mul(mul(2, static_cast<u64>(std::max(cfg.mamba_n_groups, 0))),
+                                static_cast<u64>(std::max(cfg.mamba_d_state, 0)));
+    const u64 conv_dim = add(inner, group_state);
+    const u64 win = cfg.mamba_d_conv > 1 ? static_cast<u64>(cfg.mamba_d_conv - 1) : 0;
+    const u64 conv = mul(mul(static_cast<u64>(batch), conv_dim), win);
+    return static_cast<size_t>(mul(mul(mamba_layers, add(ssm, conv)), 4));
 }
 
 size_t Model::kv_cache_bytes(const ModelConfig& cfg, int max_len) {
     if (max_len <= 0) return 0;
-    const u64 kv_dim = static_cast<u64>(cfg.kv_dim());
-    u64 layers = static_cast<u64>(cfg.num_layers);
+    const u64 cap = std::min<u64>(1ull << 40,
+        static_cast<u64>((std::numeric_limits<size_t>::max)()));
+    auto mul = [&](u64 a, u64 b) -> u64 {
+        if (a == 0 || b == 0) return 0;
+        if (a >= cap || b >= cap || a > cap / b) return cap;
+        return a * b;
+    };
+    const u64 kv_dim = static_cast<u64>(std::max(cfg.kv_dim(), 0));
+    u64 layers = static_cast<u64>(std::max(cfg.num_layers, 0));
     if (cfg.arch == ModelConfig::ArchGranite && !cfg.layer_types.empty()) {
         layers = 0;
         for (int k : cfg.layer_types) if (k == 1) ++layers;
     }
-    return static_cast<size_t>(2ull * layers * static_cast<u64>(max_len) * kv_dim * 2ull);
+    u64 bytes = mul(2, layers);
+    bytes = mul(bytes, static_cast<u64>(max_len));
+    bytes = mul(bytes, kv_dim);
+    return static_cast<size_t>(mul(bytes, 2));
 }
 
 static void check_act_device(Device dev, const char* name, const Tensor& t) {
