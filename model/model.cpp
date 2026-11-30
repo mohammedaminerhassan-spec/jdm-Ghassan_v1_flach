@@ -298,7 +298,13 @@ void ModelConfig::validate() const {
     GAI_CHECK(num_kv_heads > 0, "num_kv_heads must be > 0");
     GAI_CHECK(hidden_size % num_heads == 0, "hidden_size must be divisible by num_heads");
     GAI_CHECK(num_heads % num_kv_heads == 0, "num_heads must be divisible by num_kv_heads");
-    GAI_CHECK(head_dim() % 2 == 0, "head_dim must be even (RoPE pairs)");
+    GAI_CHECK(head_dim_override >= 0, "head_dim_override must be non-negative");
+    const i64 hd_checked = static_cast<i64>(head_dim());
+    GAI_CHECK(hd_checked > 0 && hd_checked % 2 == 0,
+              "head_dim must be positive and even (RoPE pairs)");
+    GAI_CHECK(hd_checked <= std::numeric_limits<int>::max() / num_heads &&
+              hd_checked <= std::numeric_limits<int>::max() / num_kv_heads,
+              "attention q_dim/kv_dim exceed the supported int range");
     GAI_CHECK(intermediate_size > 0, "intermediate_size must be > 0");
     GAI_CHECK(max_seq_len > 0, "max_seq_len must be > 0");
     GAI_CHECK(std::isfinite(rope_theta) && rope_theta > 0.0f, "rope_theta must be finite and > 0");
@@ -366,6 +372,13 @@ void ModelConfig::validate() const {
                          mamba_d_conv, mamba_expand, mamba_chunk_size));
         const i64 d_inner = static_cast<i64>(mamba_expand) *
                             static_cast<i64>(hidden_size);
+        const i64 state_width = 2LL * mamba_n_groups * mamba_d_state;
+        const i64 conv_dim = d_inner + state_width;
+        const i64 proj_dim = d_inner + conv_dim + mamba_n_heads;
+        GAI_CHECK(d_inner <= std::numeric_limits<int>::max() &&
+                  conv_dim <= std::numeric_limits<int>::max() &&
+                  proj_dim <= std::numeric_limits<int>::max(),
+                  "granite: Mamba inner/conv/projection dimensions exceed int range");
         const i64 scan_inner = static_cast<i64>(mamba_n_heads) *
                                static_cast<i64>(mamba_d_head);
         GAI_CHECK(scan_inner == d_inner,
