@@ -81,9 +81,9 @@ QuantizedTensor quantize(const Tensor& src_fp32, const QuantConfig& config) {
                 }
                 int32_t q = static_cast<int32_t>(val);
                 if (config.mode == QuantMode::FP8_E4M3) {
-                    q = std::max(-128, std::min(127, q));
+                    q = std::max(-240, std::min(240, q));
                 } else {
-                    q = std::max(-128, std::min(127, q));
+                    q = std::max(-57344, std::min(57344, q));
                 }
                 dst[c * per_channel + i] = static_cast<uint8_t>(q & 0xFF);
             }
@@ -115,7 +115,7 @@ QuantizedTensor quantize(const Tensor& src_fp32, const QuantConfig& config) {
             }
         }
     } else if (config.mode == QuantMode::INT8_ASYMMETRIC) {
-        // INT8 asymmetric per-tensor
+        // INT8 asymmetric per-tensor (maps to full int8_t range [-128, 127])
         float min_val = src[0], max_val = src[0];
         for (int64_t i = 1; i < numel; ++i) {
             min_val = std::min(min_val, src[i]);
@@ -123,7 +123,7 @@ QuantizedTensor quantize(const Tensor& src_fp32, const QuantConfig& config) {
         }
         
         float scale = (max_val - min_val) / 255.0f;
-        float zero_point = -min_val / scale;
+        float zero_point = -min_val / scale - 128.0f;  // Maps min_val -> -128
         
         result.data = Tensor({numel}, DType::I8, src_fp32.device());
         result.scales = Tensor({1}, DType::F32, src_fp32.device());
@@ -157,10 +157,10 @@ Tensor dequantize(const QuantizedTensor& src) {
         const float* scales = src.scales.f32();
         
         for (int c = 0; c < channels; ++c) {
-            float scale = 1.0f / scales[c];
+            float scale = scales[c];  // Dequantize: x = q / scale
             for (int64_t i = 0; i < per_channel; ++i) {
                 int8_t q = static_cast<int8_t>(data[c * per_channel + i]);
-                out[c * per_channel + i] = static_cast<float>(q) * scale;
+                out[c * per_channel + i] = static_cast<float>(q) / scale;
             }
         }
     } else if (src.config.mode == QuantMode::INT8_SYMMETRIC) {
@@ -171,19 +171,19 @@ Tensor dequantize(const QuantizedTensor& src) {
         const float* scales = src.scales.f32();
         
         for (int c = 0; c < channels; ++c) {
-            float scale = 1.0f / scales[c];
+            float scale = scales[c];  // Dequantize: x = q / scale
             for (int64_t i = 0; i < per_channel; ++i) {
-                out[c * per_channel + i] = static_cast<float>(data[c * per_channel + i]) * scale;
+                out[c * per_channel + i] = static_cast<float>(data[c * per_channel + i]) / scale;
             }
         }
     } else if (src.config.mode == QuantMode::INT8_ASYMMETRIC) {
         const int64_t numel = src.numel();
         const int8_t* data = src.data.ptr<int8_t>();
-        float scale = 1.0f / src.scales.f32()[0];
+        float scale = src.scales.f32()[0];  // Dequantize: x = (q - zp) / scale
         float zero_point = src.zero_points.f32()[0];
         
         for (int64_t i = 0; i < numel; ++i) {
-            out[i] = (static_cast<float>(data[i]) - zero_point) * scale;
+            out[i] = (static_cast<float>(data[i]) - zero_point) / scale;
         }
     }
     
@@ -484,9 +484,10 @@ Tensor from_int4_symmetric(const INT4Tensor& src) {
             if (q1 & 0x8) q1 |= 0xF0;
             if (q2 & 0x8) q2 |= 0xF0;
             
-            out[idx] = (static_cast<float>(q1) + zero_point) * scale;
+            // Dequantize: x = (q - zero_point) * scale
+            out[idx] = (static_cast<float>(q1) - zero_point) * scale;
             if (i + 1 < group_size && idx + 1 < numel) {
-                out[idx + 1] = (static_cast<float>(q2) + zero_point) * scale;
+                out[idx + 1] = (static_cast<float>(q2) - zero_point) * scale;
             }
         }
     }

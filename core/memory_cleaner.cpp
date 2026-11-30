@@ -101,4 +101,4 @@ void purge_all_caches(Device dev) {
                     after.free_vram_bytes / (1024 * 1024)));
 }
 
-}
+} // namespace gai

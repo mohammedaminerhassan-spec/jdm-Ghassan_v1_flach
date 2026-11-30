@@ -11,6 +11,7 @@
 namespace gai {
 
 struct ModelConfig {
+    // Base architecture parameters
     int   vocab_size        = 16000;
     int   hidden_size       = 768;
     int   num_layers        = 26;
@@ -23,6 +24,28 @@ struct ModelConfig {
     bool  tie_embeddings    = true;
     float init_std          = 0.02f;
 
+    // Granite 4.0 Tiny defaults (hybrid Mamba-2 architecture)
+    // These are set when arch == ArchGranite and layer_types is populated
+    // Granite 4.0 Tiny: ~3B parameters, 2048 hidden, 16 attention layers + 10 mamba layers
+    int   mamba_n_heads     = 16;    // Tiny: 16 heads
+    int   mamba_d_head      = 128;   // Tiny: 128 dim per head
+    int   mamba_d_state     = 64;    // Tiny: 64 state dim
+    int   mamba_n_groups    = 1;
+    int   mamba_d_conv      = 4;
+    int   mamba_expand      = 2;
+    int   mamba_chunk_size  = 256;
+    bool  mamba_conv_bias   = true;
+    bool  mamba_proj_bias   = false;
+
+    // Granite 4.0 default architecture identifiers
+    // Granite 4.0 series: 4.0T (tiny), 4.0 (mini), 4.0M (medium), 4.0L (large)
+    // Defaults below match Granite 4.0 base configuration for reference scaling
+    float embedding_multiplier = 1.0f;
+    float residual_multiplier  = 1.0f;
+    float attention_multiplier = 0.0f; // 0 = use sqrt(1/hd) scaling
+    float logits_scaling       = 1.0f;
+
+    // MoE configuration
     bool  use_moe           = false;
     int   num_experts       = 8;
     int   moe_top_k         = 2;
@@ -30,27 +53,25 @@ struct ModelConfig {
     bool  moe_shared        = true;
     float moe_aux_scale     = 0.01f;
     float moe_jitter        = 0.0f;
-
     bool  moe_allow_dense   = false;
+    int   shared_expert_intermediate_size = 0;
+    bool  moe_aux_free      = false;
 
-    int shared_expert_intermediate_size = 0;
-
+    // Attention and normalization
     bool  use_qk_norm       = false;
     bool  use_qkv_bias      = false;
     float z_loss_scale      = 0.0f;
     float rope_scale        = 1.0f;
     float rope_yarn_mscale  = 0.0f;
 
-    bool  moe_aux_free      = false;
-
+    // RoPE and position embeddings
     float rope_yarn_low     = 1.0f;
     float rope_yarn_high    = 32.0f;
     int   sliding_window    = 0;
-
     int   rope_type         = 1;
-
     int   position_embedding = 0;
 
+    // LoRA configuration
     int   lora_rank         = 0;
     float lora_alpha        = 16.0f;
     bool  lora_target_q     = true;
@@ -63,27 +84,14 @@ struct ModelConfig {
 
     int head_dim_override = 0;
 
+    // Architecture selection: ArchQwen (standard transformer) or ArchGranite (hybrid Mamba-2)
     enum Arch : u8 { ArchQwen = 0, ArchGranite = 1 } arch = ArchQwen;
 
     std::string base_model;
     std::string base_org;
 
+    // Layer types for Granite hybrid models (0=mamba, 1=attention)
     std::vector<int> layer_types;
-
-    float embedding_multiplier = 1.0f;
-    float residual_multiplier  = 1.0f;
-    float attention_multiplier = 0.0f;
-    float logits_scaling       = 1.0f;
-
-    int mamba_n_heads   = 48;
-    int mamba_d_head    = 64;
-    int mamba_d_state   = 128;
-    int mamba_n_groups  = 1;
-    int mamba_d_conv    = 4;
-    int mamba_expand    = 2;
-    int mamba_chunk_size = 256;
-    bool mamba_conv_bias = true;
-    bool mamba_proj_bias = false;
 
     int head_dim() const {
         if (head_dim_override > 0) return head_dim_override;
@@ -430,11 +438,11 @@ private:
     mutable std::vector<std::vector<double>> moe_tok_acc_;
     mutable u64 moe_aux_batches_ = 0;
 
+    std::vector<float>              moe_bias_acc_;
+
     std::vector<std::vector<float>> moe_bias_;
     std::vector<Tensor>             moe_bias_dev_;
     float                           moe_bias_lr_ = 0.001f;
-
-    std::vector<float>              moe_bias_acc_;
 
     Tensor                          moe_bias_acc_dev_;
     Device      device_ = Device::CPU;

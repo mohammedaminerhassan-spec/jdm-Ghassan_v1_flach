@@ -67,8 +67,8 @@ void gemm_fp16(int M, int N, int K, float alpha,
 }
 
 // ── Flash Attention (tiled, SYCL nd_range) ───────────────────────────────────
-// Work-group = one (batch, head): sub-groups process one query token at a time.
-static constexpr int FA_WG = 64;  // sub-group / work-group size (Intel EU: 8/16/32)
+// Work-group = one (batch, head, query_token): each work-item handles one token.
+static constexpr int FA_WG = 1;  // one work-item per query token
 
 void attention_forward_sycl(
         const float* q, const float* k, const float* v, float* out,
@@ -77,7 +77,7 @@ void attention_forward_sycl(
     const int group = H / KV;
     sycl::range<2> global{static_cast<size_t>(B * H),
                            static_cast<size_t>(T)};
-    sycl::range<2> local{1, FA_WG};  // 1 (b,h) × 64 threads per token
+    sycl::range<2> local{1, FA_WG};  // 1 work-item per query token
 
     // Each work-item handles: one query token q[tq], iterates over KV
     queue().submit([&](sycl::handler& cgh) {

@@ -122,11 +122,12 @@ void ModelParallelContext::create_communicators() {
     ncclGetUniqueId(&world_id);
     
     // Broadcast IDs to all ranks (using MPI or shared file)
-    // For simplicity, assume rank 0 writes to /tmp/nccl_ids_<pid>
-    // In production, use MPI_Bcast or NCCL's built-in bootstrap
+    // Use fixed path from environment or default
+    std::string id_file = std::getenv("GAI_NCCL_ID_FILE")
+        ? std::string(std::getenv("GAI_NCCL_ID_FILE"))
+        : ("/tmp/nccl_ids_" + std::to_string(group_.world_size) + "_" + std::to_string(group_.tp_size) + "_" + std::to_string(group_.pp_size));
     if (global_rank == 0) {
-        std::string path = "/tmp/nccl_ids_" + std::to_string(getpid());
-        FILE* f = fopen(path.c_str(), "wb");
+        FILE* f = fopen(id_file.c_str(), "wb");
         size_t w = fwrite(&tp_id, sizeof(tp_id), 1, f); (void)w;
         w = fwrite(&pp_id, sizeof(pp_id), 1, f); (void)w;
         w = fwrite(&dp_id, sizeof(dp_id), 1, f); (void)w;
@@ -136,8 +137,7 @@ void ModelParallelContext::create_communicators() {
     // Wait for file (simplified - use proper barrier in production)
     sleep(1);
     if (global_rank != 0) {
-        std::string path = "/tmp/nccl_ids_" + std::to_string(getpid());
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = fopen(id_file.c_str(), "rb");
         size_t r = fread(&tp_id, sizeof(tp_id), 1, f); (void)r;
         r = fread(&pp_id, sizeof(pp_id), 1, f); (void)r;
         r = fread(&dp_id, sizeof(dp_id), 1, f); (void)r;

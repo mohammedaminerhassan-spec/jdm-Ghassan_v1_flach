@@ -1899,6 +1899,10 @@ void Trainer::sync_gradients() {
     large.reserve(16);
     small.reserve(64);
     size_t small_total = 0;
+    
+    const bool tp_enabled = model_parallel_context().initialized() && 
+                            model_parallel_context().config().tensor_parallel_size > 1;
+    
     for (Parameter* p : model_.parameters()) {
         if (!p->g.defined() || p->frozen) continue;
 
@@ -1909,6 +1913,19 @@ void Trainer::sync_gradients() {
                   "DDP gradient of '" + p->name + "' must be FP32");
         size_t numel = static_cast<size_t>(p->g.numel());
         if (numel == 0) continue;
+        
+        // Check if this parameter uses row-parallel linear (TP handles its reduction)
+        bool is_row_parallel = (p->name.find(".wo.") != std::string::npos) ||
+                               (p->name.find(".w_down.") != std::string::npos) ||
+                               (p->name.find(".moe_down.") != std::string::npos) ||
+                               (p->name.find(".sh_down.") != std::string::npos) ||
+                               (p->name.find(".mamba_out_proj.") != std::string::npos);
+        
+        if (tp_enabled && is_row_parallel) {
+            // Row-parallel gradients will be reduced by TP all-reduce, skip DDP
+            continue;
+        }
+        
         if (numel >= kLarge) {
             large.push_back({static_cast<float*>(p->g.data_ptr()), numel});
         } else {
@@ -1950,9 +1967,8 @@ void Trainer::sync_gradients() {
         }
     }
     
-    // Tensor Parallel: all-reduce row-parallel gradients (wo, w_down, moe_down, sh_down)
-    if (model_parallel_context().initialized() && 
-        model_parallel_context().config().tensor_parallel_size > 1) {
+    // Tensor Parallel: all-reduce row-parallel gradients (wo, w_down, moe_down, sh_down, mamba_out_proj)
+    if (tp_enabled) {
         for (Parameter* p : model_.parameters()) {
             if (!p->g.defined() || p->frozen) continue;
             if (p->g.device() != Device::CUDA) continue;

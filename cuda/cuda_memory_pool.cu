@@ -44,7 +44,13 @@ bool CudaMemoryPool::init(int device_id, size_t release_threshold_bytes) {
         return false;
     }
 
+    // Enhanced memory pool settings for inference efficiency
+    // Default release threshold: 256 MiB (higher than 1 GiB default to reduce fragmentation)
+    // Lower allocation overhead while still releasing memory on inactivity
     uint64_t threshold = static_cast<uint64_t>(release_threshold_bytes);
+    if (threshold == 0) {
+        threshold = 256ULL * 1024 * 1024;  // 256 MiB for inference workloads
+    }
     cudaMemPoolSetAttribute(mem_pool_, cudaMemPoolAttrReleaseThreshold, &threshold);
 
     supported_ = true;
@@ -58,7 +64,8 @@ bool CudaMemoryPool::init(int device_id, size_t release_threshold_bytes) {
 }
 
 void CudaMemoryPool::shutdown() {
-    if (initialized_ && supported_) {
+    if (initialized_ && supported_ && mem_pool_) {
+        // Trim all unused memory before shutdown
         trim(0);
     }
     initialized_ = false;
@@ -77,6 +84,10 @@ void* CudaMemoryPool::allocate(size_t bytes, void* stream_handle) {
         if (err == cudaSuccess && ptr) {
             return ptr;
         }
+        // Fall back to legacy cudaMalloc on pool allocation failure
+        if (err == cudaErrorMemoryAllocation) {
+            return malloc_device(bytes);
+        }
     }
 #endif
     return malloc_device(bytes);
@@ -90,6 +101,7 @@ void CudaMemoryPool::deallocate(void* ptr, void* stream_handle) {
         cudaStream_t stream = static_cast<cudaStream_t>(stream_handle);
         cudaError_t err = cudaFreeAsync(ptr, stream);
         if (err == cudaSuccess) return;
+        // Fall back to legacy cudaFree on pool deallocation failure
     }
 #endif
     free_device(ptr);

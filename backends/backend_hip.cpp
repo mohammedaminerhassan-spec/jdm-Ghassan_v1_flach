@@ -92,9 +92,15 @@ __global__ void k_flash_attn_hip(
     float*       oh = out + b * qs  + (static_cast<size_t>(tq) * H  + h)   * hd;
 
     // Online softmax per token (causal)
+    extern __shared__ float smem_acc[];  // size = hd * sizeof(float)
+    float* acc = smem_acc;
+    
+    if (threadIdx.x < hd) {
+        acc[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+
     float m = -1e30f, lse = 0.f;
-    // Accumulate output in registers (hd <= 128 typical)
-    float acc[128] = {};
 
     for (int j = 0; j <= tq; ++j) {
         // dot(q, k[j]) — each thread handles one dimension
@@ -103,8 +109,8 @@ __global__ void k_flash_attn_hip(
             dot += qh[d] * kh[j * hd + d];
         // Warp reduction
         for (int off = WARP_SIZE/2; off >= 1; off >>= 1)
-            dot += __shfl_down(dot, off);
-        dot = __shfl(dot, 0) * scale;
+            dot += __shfl_down_sync(0xffffffffu, dot, off);
+        dot = __shfl_sync(0xffffffffu, dot, 0) * scale;
 
         float m_new = fmaxf(m, dot);
         float alpha = expf(m - m_new);
@@ -113,10 +119,12 @@ __global__ void k_flash_attn_hip(
             acc[d] = acc[d] * alpha + expf(dot - m_new) * vh[j * hd + d];
         m = m_new;
     }
+    __syncthreads();
 
     // Write normalised output
-    for (int d = tid; d < hd; d += WARP_SIZE)
-        oh[d] = acc[d] / lse;
+    if (threadIdx.x < hd) {
+        oh[threadIdx.x] = acc[threadIdx.x] / lse;
+    }
 }
 
 void attention_forward_hip(
@@ -125,7 +133,8 @@ void attention_forward_hip(
 {
     dim3 grid(B * H, T);
     dim3 block(WARP_SIZE); // one wavefront per token
-    hipLaunchKernelGGL(k_flash_attn_hip, grid, block, 0, 0,
+    size_t shmem_size = static_cast<size_t>(hd) * sizeof(float);
+    hipLaunchKernelGGL(k_flash_attn_hip, grid, block, shmem_size, 0,
                        q, k, v, out, T, H, KV, hd, scale, B);
     HIP_CHECK(hipGetLastError());
 }
