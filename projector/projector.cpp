@@ -370,6 +370,9 @@ void VisionTower::encode_patches_tensor(const float* pixels, Tensor& out) const 
 }
 
 void VisionTower::encode_patches(const float* pixels, std::vector<float>& out) const {
+    out.clear();
+    GAI_CHECK(valid_ && pixels != nullptr,
+              "VisionTower::encode_patches requires a valid model and non-null pixels");
     Tensor patches_dev;
     encode_patches_tensor(pixels, patches_dev);
     const size_t n = static_cast<size_t>(patches_dev.numel());
@@ -378,6 +381,13 @@ void VisionTower::encode_patches(const float* pixels, std::vector<float>& out) c
 }
 
 void VisionTower::encode_pooled_features(const float* pixels, Tensor& out_pooled) const {
+    out_pooled = Tensor();
+    GAI_CHECK(valid_ && pixels != nullptr,
+              "VisionTower::encode_pooled_features requires a valid model and non-null pixels");
+    const u64 pooled_elements = static_cast<u64>(cfg_.pooled_patches()) *
+                               static_cast<u64>(cfg_.dim);
+    GAI_CHECK(pooled_elements > 0 && pooled_elements <= (1ull << 28),
+              "VisionTower::encode_pooled_features output exceeds 1 GiB");
     Tensor patches_dev;
     encode_patches_tensor(pixels, patches_dev);
     const int P_out = cfg_.pooled_patches();
@@ -397,6 +407,11 @@ void VisionTower::encode_video_pooled_features(const std::vector<const float*>& 
     const int P_out = cfg_.pooled_patches();
     const int P_all = cfg_.n_patches();
     const int D     = cfg_.dim;
+    const u64 output_elements = static_cast<u64>(F) *
+                                static_cast<u64>(P_out) *
+                                static_cast<u64>(D);
+    GAI_CHECK(output_elements > 0 && output_elements <= (1ull << 28),
+              "VisionTower::encode_video_pooled_features output exceeds 1 GiB");
     const float* te = time_embed_.defined() ? time_embed_.f32() : nullptr;
 
     out_pooled = Tensor::empty({static_cast<i64>(F) * P_out, D}, DType::F32, dev_);
@@ -432,8 +447,10 @@ void VisionTower::encode_video_tensor(const std::vector<const float*>& frames_ch
               "VisionTower::encode_video_tensor received invalid frame count");
     const u64 total_tokens64 =
         static_cast<u64>(frames_chw.size()) * static_cast<u64>(cfg_.pooled_patches());
-    GAI_CHECK(total_tokens64 > 0 && total_tokens64 <= static_cast<u64>(std::numeric_limits<int>::max()),
-              "VisionTower::encode_video_tensor token count exceeds INT_MAX");
+    GAI_CHECK(total_tokens64 > 0 &&
+              total_tokens64 <= static_cast<u64>(std::numeric_limits<int>::max()) &&
+              total_tokens64 * static_cast<u64>(cfg_.out_dim) <= (1ull << 28),
+              "VisionTower::encode_video_tensor token/output size exceeds safe bounds");
     const int F = static_cast<int>(frames_chw.size());
     for (const float* frame : frames_chw)
         GAI_CHECK(frame != nullptr, "VisionTower::encode_video_tensor received a null frame");
@@ -456,7 +473,6 @@ void VisionTower::encode(const float* pixels, std::vector<float>& out) const {
 void VisionTower::encode_video(const std::vector<const float*>& frames_chw, std::vector<float>& out) const {
     out.clear();
     if (frames_chw.empty()) return;
-    const int F = static_cast<int>(frames_chw.size());
     Tensor out_t;
     encode_video_tensor(frames_chw, out_t);
     const size_t n = static_cast<size_t>(out_t.numel());
@@ -486,6 +502,10 @@ bool VisionTower::encode_video_file(const std::string& path, int max_frames, std
 }
 
 void VisionTower::forward_projector(Device dev, const float* in_features, float* out_tokens, int num_tokens) const {
+    GAI_CHECK(valid_ && in_features && out_tokens && num_tokens > 0,
+              "VisionTower::forward_projector requires valid model, pointers and positive token count");
+    GAI_CHECK(static_cast<u64>(num_tokens) * static_cast<u64>(cfg_.out_dim) <= (1ull << 28),
+              "VisionTower::forward_projector output exceeds 1 GiB");
     const int D = cfg_.dim;
     const int O = cfg_.out_dim;
     const int inter = (cfg_.proj_hidden > 0) ? cfg_.proj_hidden : O;
