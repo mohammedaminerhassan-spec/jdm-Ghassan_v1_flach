@@ -32,11 +32,14 @@ static inline int grid_for(i64 n, int block) {
 static thread_local void*  g_ws = nullptr;
 static thread_local size_t g_ws_bytes = 0;
 
-// Small device-side descriptor table shared by multi-tensor optimizer updates
-// and multi-tensor norm reduction. Capacity is retained across training steps.
-static thread_local void*  g_multi_descs = nullptr;
-static thread_local size_t g_multi_descs_bytes = 0;
-static thread_local int    g_multi_descs_device = -1;
+// Descriptor buffers and host snapshots are separate for optimizer updates and
+// gradient-norm reductions: the two kernels may be queued back-to-back each step.
+static thread_local void*  g_adamw_descs = nullptr;
+static thread_local size_t g_adamw_descs_bytes = 0;
+static thread_local int    g_adamw_descs_device = -1;
+static thread_local void*  g_norm_descs = nullptr;
+static thread_local size_t g_norm_descs_bytes = 0;
+static thread_local int    g_norm_descs_device = -1;
 
 struct AdamWDeviceParam {
     float* weight;
@@ -54,28 +57,60 @@ struct NormDeviceSpan {
     i64 first_block;
 };
 
-static void* multi_desc_workspace(size_t bytes) {
+static thread_local std::vector<AdamWDeviceParam> g_adamw_host_descs;
+static thread_local std::vector<AdamWDeviceParam> g_adamw_cached_descs;
+static thread_local std::vector<NormDeviceSpan> g_norm_host_descs;
+static thread_local std::vector<NormDeviceSpan> g_norm_cached_descs;
+
+static void* ensure_desc_workspace(void*& ptr, size_t& capacity,
+                                   int& allocated_device, size_t bytes,
+                                   const char* label) {
     if (bytes == 0) return nullptr;
     int current_device = -1;
     CU_CHECK(cudaGetDevice(&current_device));
-    if (g_multi_descs && g_multi_descs_device != current_device) {
-        CU_CHECK(cudaFree(g_multi_descs));
-        g_multi_descs = nullptr;
-        g_multi_descs_bytes = 0;
+    if (ptr && allocated_device != current_device) {
+        CU_CHECK(cudaFree(ptr));
+        ptr = nullptr;
+        capacity = 0;
+        allocated_device = -1;
     }
-    if (bytes > g_multi_descs_bytes) {
+    if (bytes > capacity || !ptr) {
         void* fresh = nullptr;
         CU_CHECK(cudaMalloc(&fresh, bytes));
-        if (g_multi_descs) CU_CHECK(cudaFree(g_multi_descs));
-        g_multi_descs = fresh;
-        g_multi_descs_bytes = bytes;
-        g_multi_descs_device = current_device;
-    } else if (!g_multi_descs) {
-        CU_CHECK(cudaMalloc(&g_multi_descs, bytes));
-        g_multi_descs_bytes = bytes;
-        g_multi_descs_device = current_device;
+        if (ptr) CU_CHECK(cudaFree(ptr));
+        ptr = fresh;
+        capacity = bytes;
+        allocated_device = current_device;
     }
-    return g_multi_descs;
+    (void)label;
+    return ptr;
+}
+
+static bool same_adamw_descs(const std::vector<AdamWDeviceParam>& a,
+                             const std::vector<AdamWDeviceParam>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto& x = a[i];
+        const auto& y = b[i];
+        if (x.weight != y.weight || x.grad != y.grad ||
+            x.first_moment != y.first_moment ||
+            x.second_moment != y.second_moment ||
+            x.numel != y.numel || x.first_block != y.first_block ||
+            x.weight_decay != y.weight_decay)
+            return false;
+    }
+    return true;
+}
+
+static bool same_norm_descs(const std::vector<NormDeviceSpan>& a,
+                            const std::vector<NormDeviceSpan>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].grad != b[i].grad || a[i].numel != b[i].numel ||
+            a[i].first_block != b[i].first_block)
+            return false;
+    }
+    return true;
 }
 
 struct SceAcc;
@@ -119,10 +154,18 @@ void free_workspace() {
     if (g_ws) cudaFree(g_ws);
     g_ws = nullptr;
     g_ws_bytes = 0;
-    if (g_multi_descs) cudaFree(g_multi_descs);
-    g_multi_descs = nullptr;
-    g_multi_descs_bytes = 0;
-    g_multi_descs_device = -1;
+    if (g_adamw_descs) cudaFree(g_adamw_descs);
+    g_adamw_descs = nullptr;
+    g_adamw_descs_bytes = 0;
+    g_adamw_descs_device = -1;
+    if (g_norm_descs) cudaFree(g_norm_descs);
+    g_norm_descs = nullptr;
+    g_norm_descs_bytes = 0;
+    g_norm_descs_device = -1;
+    g_adamw_host_descs.clear();
+    g_adamw_cached_descs.clear();
+    g_norm_host_descs.clear();
+    g_norm_cached_descs.clear();
     if (g_sce_acc) { cudaFree(g_sce_acc); g_sce_acc = nullptr; }
     free_sampling_workspace();
     moe_free_workspace();
@@ -1694,8 +1737,8 @@ void adamw_step_multi(const std::vector<ops::AdamWParamView>& params,
     GAI_CHECK(params.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
               "adamw_step_multi: parameter count exceeds INT_MAX");
 
-    std::vector<AdamWDeviceParam> host;
-    host.reserve(params.size());
+    g_adamw_host_descs.clear();
+    g_adamw_host_descs.reserve(std::max(g_adamw_host_descs.capacity(), params.size()));
     i64 total_blocks = 0;
     constexpr i64 kBlock = 256;
     for (const ops::AdamWParamView& p : params) {
@@ -1705,22 +1748,33 @@ void adamw_step_multi(const std::vector<ops::AdamWParamView>& params,
         const i64 blocks = p.numel / kBlock + (p.numel % kBlock != 0 ? 1 : 0);
         GAI_CHECK(blocks > 0 && total_blocks <= std::numeric_limits<i64>::max() - blocks,
                   "adamw_step_multi: total block count overflow");
-        host.push_back(AdamWDeviceParam{
+        g_adamw_host_descs.push_back(AdamWDeviceParam{
             p.weight, p.grad, p.first_moment, p.second_moment,
             p.numel, total_blocks, p.weight_decay
         });
         total_blocks += blocks;
     }
-    if (host.empty()) return;
+    if (g_adamw_host_descs.empty()) return;
 
-    GAI_CHECK(host.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
+    GAI_CHECK(g_adamw_host_descs.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
               "adamw_step_multi: active parameter count exceeds INT_MAX");
-    const size_t bytes = host.size() * sizeof(AdamWDeviceParam);
-    auto* device_params = static_cast<AdamWDeviceParam*>(multi_desc_workspace(bytes));
-    CU_CHECK(cudaMemcpy(device_params, host.data(), bytes, cudaMemcpyHostToDevice));
+    const size_t bytes = g_adamw_host_descs.size() * sizeof(AdamWDeviceParam);
+    auto* device_params = static_cast<AdamWDeviceParam*>(ensure_desc_workspace(
+        g_adamw_descs, g_adamw_descs_bytes, g_adamw_descs_device,
+        bytes, "AdamW descriptor table"));
+    // Parameter/gradient/moment storage addresses are stable for the lifetime
+    // of an optimizer. Avoid re-uploading an identical descriptor table every
+    // step; refresh it only when the model's storage layout changes.
+    if (!same_adamw_descs(g_adamw_host_descs, g_adamw_cached_descs)) {
+        CU_CHECK(cudaMemcpy(device_params, g_adamw_host_descs.data(),
+                           bytes, cudaMemcpyHostToDevice));
+        g_adamw_cached_descs.assign(g_adamw_host_descs.begin(),
+                                    g_adamw_host_descs.end());
+    }
 
     const int grid = static_cast<int>(std::min<i64>(total_blocks, 65535));
-    k_adamw_multi<<<grid, 256>>>(device_params, static_cast<int>(host.size()),
+    k_adamw_multi<<<grid, 256>>>(device_params,
+                                  static_cast<int>(g_adamw_host_descs.size()),
                                   total_blocks, lr, b1, b2, eps, bc1, bc2, gscale);
     CU_CHECK(cudaGetLastError());
 }
@@ -1851,8 +1905,8 @@ double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& par
               "global_sq_norm_multi: active tensor count exceeds INT_MAX");
 
     constexpr i64 kElementsPerBlock = 1024;
-    std::vector<NormDeviceSpan> host;
-    host.reserve(active);
+    g_norm_host_descs.clear();
+    g_norm_host_descs.reserve(std::max(g_norm_host_descs.capacity(), active));
     i64 total_blocks = 0;
     for (const auto& part : parts) {
         if (part.second <= 0) continue;
@@ -1861,15 +1915,22 @@ double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& par
         GAI_CHECK(blocks > 0 &&
                   total_blocks <= std::numeric_limits<i64>::max() - blocks,
                   "global_sq_norm_multi: total block count overflow");
-        host.push_back(NormDeviceSpan{part.first, part.second, total_blocks});
+        g_norm_host_descs.push_back(NormDeviceSpan{part.first, part.second, total_blocks});
         total_blocks += blocks;
     }
 
     GAI_CHECK(total_blocks <= static_cast<i64>(std::numeric_limits<int>::max()) * 1024,
               "global_sq_norm_multi: partial count is unreasonable");
-    const size_t desc_bytes = host.size() * sizeof(NormDeviceSpan);
-    auto* device_spans = static_cast<NormDeviceSpan*>(multi_desc_workspace(desc_bytes));
-    CU_CHECK(cudaMemcpy(device_spans, host.data(), desc_bytes, cudaMemcpyHostToDevice));
+    const size_t desc_bytes = g_norm_host_descs.size() * sizeof(NormDeviceSpan);
+    auto* device_spans = static_cast<NormDeviceSpan*>(ensure_desc_workspace(
+        g_norm_descs, g_norm_descs_bytes, g_norm_descs_device,
+        desc_bytes, "gradient-norm descriptor table"));
+    if (!same_norm_descs(g_norm_host_descs, g_norm_cached_descs)) {
+        CU_CHECK(cudaMemcpy(device_spans, g_norm_host_descs.data(),
+                           desc_bytes, cudaMemcpyHostToDevice));
+        g_norm_cached_descs.assign(g_norm_host_descs.begin(),
+                                    g_norm_host_descs.end());
+    }
 
     // Use the existing thread-local workspace for partials and one double result.
     const size_t partial_count = static_cast<size_t>(total_blocks);
@@ -1885,7 +1946,7 @@ double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& par
 
     const int grid = static_cast<int>(std::min<i64>(total_blocks, 65535));
     const size_t sh = sizeof(float) * ((256 + WARP - 1) / WARP + 1);
-    k_sqnorm_multi<<<grid, 256, sh>>>(device_spans, static_cast<int>(host.size()),
+    k_sqnorm_multi<<<grid, 256, sh>>>(device_spans, static_cast<int>(g_norm_host_descs.size()),
                                       total_blocks, partial);
     CU_CHECK(cudaGetLastError());
 
