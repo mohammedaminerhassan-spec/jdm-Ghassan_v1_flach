@@ -107,6 +107,8 @@ void gemm_nn_half(Device dev, const float* A, const u16* B, float* C, int M, int
 
 void add(Device dev, const float* a, const float* b, float* out, i64 n);
 void add_inplace(Device dev, float* a, const float* b, i64 n);
+void muon_ns_update(Device dev, float* x, const float* y,
+                    float alpha, float beta, i64 n);
 void add_bias(Device dev, const float* b, float* y, i64 rows, int cols);
 void bias_backward(Device dev, const float* dy, float* db, i64 rows, int cols);
 void scale_inplace(Device dev, float* a, float s, i64 n);
