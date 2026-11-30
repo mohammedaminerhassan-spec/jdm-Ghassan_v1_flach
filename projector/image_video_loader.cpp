@@ -457,7 +457,10 @@ ImageBuffer load_image_any(const std::string& path, int target_w, int target_h,
         return buf;
     }
 
-    if (path.size() >= 4 && path.substr(path.size() - 4) == ".ppm") {
+    if (path.size() >= 4 &&
+        (path.substr(path.size() - 4) == ".ppm" ||
+         path.substr(path.size() - 4) == ".pgm" ||
+         path.substr(path.size() - 4) == ".pnm")) {
         if (load_ppm_raw(path, buf.chw_data.data(), 3, target_h, target_w)) {
             buf.valid = true;
             return buf;
@@ -514,7 +517,7 @@ VideoBuffer load_video_any(const std::string& path, int max_frames, int target_w
     if (frame_pixels == 0 ||
         frame_pixels > kMaxVideoBytes / (3ull * sizeof(float)) ||
         static_cast<uint64_t>(max_frames) >
-            kMaxVideoBytes / (frame_pixels * 3ull))
+            kMaxVideoBytes / (frame_pixels * 3ull * sizeof(float)))
         return vbuf;
 
     const double duration = probe_video_duration_seconds(path);
@@ -547,9 +550,8 @@ VideoBuffer load_video_any(const std::string& path, int max_frames, int target_w
 
     std::vector<uint8_t> raw_all;
     const bool ffmpeg_ok = run_capture(args, raw_all);
-    const size_t frame_pixels = static_cast<size_t>(target_w) *
-                                static_cast<size_t>(target_h);
-    const size_t frame_bytes = frame_pixels * 3;
+    const size_t frame_pixels_size = static_cast<size_t>(frame_pixels);
+    const size_t frame_bytes = frame_pixels_size * 3ull;
     const float inv255 = 1.0f / 255.0f;
 
     if (!ffmpeg_ok || frame_bytes == 0 || raw_all.size() < frame_bytes) {
@@ -557,14 +559,14 @@ VideoBuffer load_video_any(const std::string& path, int max_frames, int target_w
         return vbuf;
     }
 
-    const size_t plane_stride = frame_pixels;
+    const size_t plane_stride = frame_pixels_size;
     const uint8_t* cursor = raw_all.data();
     size_t remaining = raw_all.size();
     vbuf.frames.reserve(static_cast<size_t>(max_frames));
 
     while (remaining >= frame_bytes &&
            static_cast<int>(vbuf.frames.size()) < max_frames) {
-        std::vector<float> chw(frame_pixels * 3);
+        std::vector<float> chw(frame_pixels_size * 3ull);
         float* r_plane = chw.data();
         float* g_plane = r_plane + plane_stride;
         float* b_plane = g_plane + plane_stride;
@@ -572,7 +574,7 @@ VideoBuffer load_video_any(const std::string& path, int max_frames, int target_w
 #ifdef GAI_OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (i64 i = 0; i < static_cast<i64>(frame_pixels); ++i) {
+        for (i64 i = 0; i < static_cast<i64>(frame_pixels_size); ++i) {
             const size_t src_idx = static_cast<size_t>(i) * 3;
             r_plane[i] = static_cast<float>(cursor[src_idx + 0]) * inv255;
             g_plane[i] = static_cast<float>(cursor[src_idx + 1]) * inv255;
