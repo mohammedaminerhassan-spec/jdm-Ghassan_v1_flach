@@ -1716,21 +1716,6 @@ Activations Model::make_activations(int B, int T, bool with_grad, int ce_chunks)
             a.saved_qk_raw_q.resize(static_cast<size_t>(L));
             a.saved_qk_raw_k.resize(static_cast<size_t>(L));
         }
-        {
-            const size_t need_tmp =
-                static_cast<size_t>(B) * static_cast<size_t>(cfg_.num_heads) *
-                static_cast<size_t>(T) * static_cast<size_t>(T) * sizeof(float);
-            if (need_tmp > (800ULL << 20)) {
-                GAI_FAIL(strfmt("attention tmp needs %s (B=%d H=%d T=%d). "
-                                "Lower batch_size/seq_len or enable ce_chunks "
-                                "(T=4096 needs 1.6GB transient).",
-                                human_bytes(need_tmp).c_str(), B, cfg_.num_heads, T));
-            } else if (need_tmp > (400ULL << 20)) {
-                log_warn(strfmt("[model] attention tmp large (%s); T4 frag risk",
-                                human_bytes(need_tmp).c_str()));
-            }
-        }
-        a.attn_probs_tmp = mk({static_cast<i64>(B) * cfg_.num_heads * T * T}, device_, acc);
         a.saved_attout.resize(static_cast<size_t>(L));
         a.saved_xmid.resize(static_cast<size_t>(L));
         a.saved_xb2.resize(static_cast<size_t>(L));
@@ -2813,16 +2798,12 @@ double Model::forward_backward(const i32* ids, const i32* targets, int B, int T,
         ops::zero(dev, act.dq.f32(), N * qd);
         ops::zero(dev, act.dk.f32(), N * kvd);
         ops::zero(dev, act.dv.f32(), N * kvd);
-        ops::attention_forward_ex(dev, act.saved_q[sl].f32(), act.saved_k[sl].f32(),
-                                  act.saved_v[sl].f32(), act.att_out.f32(),
-                                  act.attn_probs_tmp.f32(),
-                                  B, T, H, KV, hd, scale, cfg_.sliding_window,
-                                  segment_ids);
         ops::attention_backward_ex(dev, act.saved_q[sl].f32(), act.saved_k[sl].f32(),
-                                   act.saved_v[sl].f32(), act.attn_probs_tmp.f32(),
+                                   act.saved_v[sl].f32(), act.saved_attout[sl].f32(),
                                    act.dattout.f32(),
                                    act.dq.f32(), act.dk.f32(), act.dv.f32(),
-                                   B, T, H, KV, hd, scale, cfg_.sliding_window);
+                                   B, T, H, KV, hd, scale, cfg_.sliding_window,
+                                   segment_ids);
 
         if (cfg_.position_embedding != 1)
             ops::rope_backward_cached(dev, act.dq.f32(), act.dk.f32(), act.pos.i32p(), rope_freq_bwd,
