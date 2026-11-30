@@ -757,11 +757,21 @@ bool ParquetReader::read_rows(const std::string& path,
             if (schema_map.count(col.column_name)) col_info = schema_map[col.column_name];
 
             int64_t offset = (col.dictionary_page_offset > 0) ? col.dictionary_page_offset : col.data_page_offset;
-            if (offset < 4 || offset >= static_cast<int64_t>(file_size)) {
-                if (err) *err = "Corrupt column page offset in " + col.column_name;
+            if (offset < 4 || offset >= static_cast<int64_t>(file_size) ||
+                col.total_compressed_size <= 0 ||
+                static_cast<uint64_t>(col.total_compressed_size) >
+                    static_cast<uint64_t>(file_size) - static_cast<uint64_t>(offset) ||
+                col.num_values < 0) {
+                if (err) *err = "Corrupt column chunk bounds in " + col.column_name;
                 return false;
             }
+            const uint64_t chunk_end = static_cast<uint64_t>(offset) +
+                                       static_cast<uint64_t>(col.total_compressed_size);
             f.seekg(static_cast<std::streampos>(offset));
+            if (!f.good()) {
+                if (err) *err = "Cannot seek to column chunk in " + col.column_name;
+                return false;
+            }
 
             std::vector<ParquetCell> dictionary;
             std::vector<ParquetCell> column_cells;
@@ -773,21 +783,51 @@ bool ParquetReader::read_rows(const std::string& path,
             column_cells.reserve(static_cast<size_t>(rg.num_rows));
             int64_t values_read = 0;
 
-            while (values_read < col.num_values && f.tellg() < static_cast<std::streampos>(offset + col.total_compressed_size)) {
-                std::vector<uint8_t> hdr_buf(1024);
-                auto hdr_start = f.tellg();
-                f.read(reinterpret_cast<char*>(hdr_buf.data()), hdr_buf.size());
-                std::streamsize actual_read = f.gcount();
-                if (actual_read <= 0) break;
+            while (values_read < col.num_values) {
+                const auto hdr_start = f.tellg();
+                if (hdr_start == std::istream::pos_type(-1)) {
+                    if (err) *err = "Invalid page-header position in " + col.column_name;
+                    return false;
+                }
+                const uint64_t header_offset = static_cast<uint64_t>(hdr_start);
+                if (header_offset >= chunk_end) {
+                    if (err) *err = "Column chunk ended before all values were decoded in " + col.column_name;
+                    return false;
+                }
+                const size_t header_bytes = static_cast<size_t>(
+                    std::min<uint64_t>(1024, chunk_end - header_offset));
+                std::vector<uint8_t> hdr_buf(header_bytes);
+                f.read(reinterpret_cast<char*>(hdr_buf.data()),
+                       static_cast<std::streamsize>(hdr_buf.size()));
+                const std::streamsize actual_read = f.gcount();
+                if (actual_read <= 0) {
+                    if (err) *err = "Truncated page header in " + col.column_name;
+                    return false;
+                }
 
                 thrift::Reader tr(hdr_buf.data(), static_cast<size_t>(actual_read));
                 PageHeaderInfo phdr;
                 if (!parse_page_header(tr, phdr, err)) return false;
 
-                f.seekg(hdr_start + static_cast<std::streampos>(tr.pos()));
+                const auto payload_pos = hdr_start + static_cast<std::streamoff>(tr.pos());
+                if (payload_pos == std::istream::pos_type(-1) || payload_pos < hdr_start) {
+                    if (err) *err = "Invalid page payload position in " + col.column_name;
+                    return false;
+                }
+                const uint64_t payload_offset = static_cast<uint64_t>(payload_pos);
+                if (payload_offset > chunk_end) {
+                    if (err) *err = "Page header exceeds column chunk in " + col.column_name;
+                    return false;
+                }
+                f.seekg(payload_pos);
+                if (!f.good()) {
+                    if (err) *err = "Cannot seek to page payload in " + col.column_name;
+                    return false;
+                }
 
-                if (phdr.compressed_page_size <= 0 || phdr.compressed_page_size > (1 << 30)) {
-                    if (err) *err = "Invalid page size in column: " + col.column_name;
+                if (phdr.compressed_page_size <= 0 || phdr.compressed_page_size > (1 << 30) ||
+                    static_cast<uint64_t>(phdr.compressed_page_size) > chunk_end - payload_offset) {
+                    if (err) *err = "Invalid page size or page overruns its column chunk in " + col.column_name;
                     return false;
                 }
                 if (phdr.num_values < 0 || static_cast<uint64_t>(phdr.num_values) > file_size) {
@@ -795,7 +835,8 @@ bool ParquetReader::read_rows(const std::string& path,
                     return false;
                 }
 
-                if (col.data_page_offset + static_cast<uint64_t>(phdr.compressed_page_size) > file_size) {
+                if (payload_offset > file_size ||
+                    static_cast<uint64_t>(phdr.compressed_page_size) > file_size - payload_offset) {
                     if (err) *err = "Page payload exceeds file in column: " + col.column_name;
                     return false;
                 }
@@ -818,17 +859,13 @@ bool ParquetReader::read_rows(const std::string& path,
                         p_size = decomp.size();
                     }
 
-                    if (phdr.num_values < 0 || static_cast<uint64_t>(phdr.num_values) > p_size) {
-                        if (err) *err = "Invalid dictionary value count in " + col.column_name;
+                    if (phdr.num_values < 0 || static_cast<uint64_t>(phdr.num_values) > p_size ||
+                        phdr.num_values > 1000000 ||
+                        static_cast<uint64_t>(phdr.num_values) > static_cast<uint64_t>(p_size) * 8ull) {
+                        if (err) *err = "Invalid or implausible dictionary size in " + col.column_name;
                         return false;
                     }
                     size_t p_pos = 0;
-                    if (phdr.num_values > 1000000 || phdr.num_values > static_cast<i32>(p_size) * 8)
-                        return false;
-                    if (phdr.num_values > 1000000 || phdr.num_values > static_cast<i32>(p_size) * 8) {
-                        if (err) *err = "Implausible dictionary size in " + col.column_name;
-                        return false;
-                    }
                     dictionary.resize(static_cast<size_t>(phdr.num_values));
                     for (int i = 0; i < phdr.num_values; ++i) {
                         if (!decode_plain_cell(p_data, p_size, p_pos, col.type, col_info.type_length, dictionary[i])) {

@@ -308,7 +308,7 @@ bool Shard::load(const std::string& path) {
     streaming_ = false;
     ShardHeader h{};
     if (!read_shard_header(f, h)) return false;
-    if (h.magic != GBIN_MAGIC || h.version != GBIN_VERSION) return false;
+    if (h.magic != GBIN_MAGIC || h.version < 1 || h.version > GBIN_VERSION) return false;
     if (!valid_shard_size(path, h)) return false;
     if (h.n_tokens > (128ull << 20)) return false;
 
@@ -576,10 +576,15 @@ bool DataLoader::open_mix(const std::string& dir, const std::map<std::string, do
                 GAI_FAIL("dataloader: shard " + p + " was built with vocab_size " +
                          std::to_string(s.header().vocab_size) + " but the model uses " +
                          std::to_string(vocab_size_) + "; rebuild the dataset");
-            if (tok_fingerprint_ != 0 && s.header().tok_fingerprint != 0 &&
-                s.header().tok_fingerprint != tok_fingerprint_)
-                GAI_FAIL("dataloader: shard " + p + " was built with a different tokenizer " +
-                         "(fingerprint mismatch); rebuild the dataset");
+            if (tok_fingerprint_ != 0) {
+                if (s.header().tok_fingerprint == 0)
+                    GAI_FAIL("dataloader: shard " + p + " has no tokenizer fingerprint, but this run "
+                             "pins " + fingerprint_hex(tok_fingerprint_) +
+                             "; rebuild the dataset with the current tokenizer");
+                if (s.header().tok_fingerprint != tok_fingerprint_)
+                    GAI_FAIL("dataloader: shard " + p + " was built with a different tokenizer " +
+                             "(fingerprint mismatch); rebuild the dataset");
+            }
             const u64 min_tokens = spec.pack_sequences ? 2u : static_cast<u64>(spec.seq_len) + 1u;
             if (s.n_tokens() < min_tokens) {
                 log_warn("dataloader: shard too small, skipped: " + p);
@@ -840,77 +845,15 @@ void DataLoader::skip_batches(i64 n) {
 void DataLoader::fast_forward(i64 n) {
     if (n <= 0) return;
     if (use_mix_ ? groups_.empty() : shards_.empty()) return;
-    const int B = spec_.batch_size;
-    const int T = spec_.seq_len;
+
+    // Do not duplicate the sampling logic here. Packed rows, mixture selection,
+    // retry paths, and document-boundary sampling all consume RNG state. Calling
+    // next() is the single source of truth for those transitions and makes an
+    // exact resume after fast-forward identical to uninterrupted training.
+    Batch discarded;
     for (i64 step = 0; step < n; ++step) {
-        for (int b = 0; b < B; ++b) {
-            for (int attempt = 0; attempt < 8; ++attempt) {
-                const Shard* shp = nullptr;
-                if (use_mix_) {
-                    double r = (double)rng_.uniform();
-                    double acc = 0.0;
-                    size_t gi = groups_.size() - 1;
-                    for (size_t i = 0; i < groups_.size(); ++i) {
-                        acc += groups_[i].weight;
-                        if (r < acc) { gi = i; break; }
-                    }
-                    const DomainGroup& g = groups_[gi];
-                    u64 pick = rng_.below(g.total_tokens);
-                    size_t si = 0;
-                    for (; si + 1 < g.shards.size(); ++si) {
-                        if (pick < g.shards[si].n_tokens()) break;
-                        pick -= g.shards[si].n_tokens();
-                    }
-                    shp = &g.shards[si];
-                } else {
-                    u64 pick = rng_.below(total_tokens_);
-                    size_t si = 0;
-                    for (; si + 1 < shards_.size(); ++si) {
-                        if (pick < shards_[si].n_tokens()) break;
-                        pick -= shards_[si].n_tokens();
-                    }
-                    shp = &shards_[si];
-                }
-                if (pack_sequences_) {
-                    int pos = 0;
-                    while (pos < T) {
-                        u64 nd = shp->n_docs();
-                        if (nd == 0) break;
-                        u64 doc_start = shp->doc_start_at(rng_.below(nd));
-                        u64 doc_end = shp->doc_end(doc_start);
-                        u64 doc_len = doc_end > doc_start ? doc_end - doc_start : 0;
-                        if (doc_len == 0) continue;
-                        u64 want = std::min<u64>(doc_len, static_cast<u64>(T - pos) + 1);
-                        if (doc_start + want > shp->n_tokens()) want = shp->n_tokens() - doc_start;
-                        if (want == 0) break;
-                        pos += static_cast<int>(std::min<u64>(want, static_cast<u64>(T - pos)));
-                    }
-                } else {
-                    u64 best_avail = 0;
-                    for (int fa = 0; fa < 4; ++fa) {
-                        u64 max_start = shp->n_tokens() > 0 ? shp->n_tokens() - 1 : 0;
-                        u64 start = max_start > 0 ? rng_.below(max_start + 1) : 0;
-                        u64 doc_end_idx = shp->doc_end(start);
-                        u64 avail = (doc_end_idx > start) ? (doc_end_idx - start) : 0;
-                        if (avail == 0) {
-                            u64 nd = shp->n_docs();
-                            start = (nd > 0) ? shp->doc_start_at(rng_.below(nd)) : 0;
-                            doc_end_idx = shp->doc_end(start);
-                            avail = (doc_end_idx > start) ? (doc_end_idx - start) : 0;
-                        }
-                        if (avail > best_avail) {
-                            best_avail = avail;
-                            if (best_avail >= static_cast<u64>(T) + 1) break;
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        ++batches_;
-        ++committed_batches_;
+        if (!next(discarded)) break;
     }
-    committed_state_ = capture_current_state();
 }
 
 void DataLoader::reseed(u64 seed) {

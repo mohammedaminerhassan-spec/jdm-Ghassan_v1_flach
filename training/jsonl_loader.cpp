@@ -270,7 +270,13 @@ int JsonlLoader::process_directory(const std::string& dir,
             if (fs::exists(out_path, ec)) {
                 auto t_jsonl = fs::last_write_time(entry.path(), ec);
                 auto t_gbin  = fs::last_write_time(out_path, ec);
-                if (t_gbin >= t_jsonl) continue;
+                if (!ec && t_gbin >= t_jsonl) {
+                    Shard existing;
+                    if (existing.load_header(out_path.string()) &&
+                        existing.header().tok_fingerprint == tk.fingerprint() &&
+                        existing.header().vocab_size == static_cast<u32>(tk.vocab_size()))
+                        continue;
+                }
             }
 
             if (convert_to_gbin(path, out_path.string(), tk, max_seq_len)) {

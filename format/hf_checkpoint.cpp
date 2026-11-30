@@ -33,6 +33,7 @@ bool SafeTensorsFile::open(const std::string& path) {
     tensors_.clear();
     data_ = nullptr;
     path_ = path;
+    file_size_ = 0;
 
     if (!mmap_.open(path)) {
         log_error("[safetensors] cannot open or mmap: " + path);
@@ -47,13 +48,15 @@ bool SafeTensorsFile::open(const std::string& path) {
     const uint8_t* base = static_cast<const uint8_t*>(mmap_.data());
     uint64_t header_len = 0;
     std::memcpy(&header_len, base, 8);
-    if (header_len == 0 || header_len > file_size_ - 8) {
-        log_error("[safetensors] bad header length: " + path);
+    // Avoid allocating an unbounded header from an untrusted checkpoint.
+    if (header_len == 0 || header_len > file_size_ - 8 ||
+        header_len > (256ull << 20)) {
+        log_error("[safetensors] invalid or excessive header length: " + path);
         return false;
     }
 
-    std::string header(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(header_len));
-
+    std::string header(reinterpret_cast<const char*>(base + 8),
+                       static_cast<size_t>(header_len));
     Json j;
     std::string err;
     if (!Json::parse(header, j, &err) || !j.is_object()) {
@@ -61,29 +64,89 @@ bool SafeTensorsFile::open(const std::string& path) {
         return false;
     }
 
+    const uint64_t data_size = file_size_ - 8 - header_len;
+    struct Range { uint64_t begin; uint64_t end; std::string name; };
+    std::vector<Range> ranges;
+    ranges.reserve(j.size());
+
     for (const auto& [name, info] : j.items()) {
         if (name == "__metadata__") continue;
-        if (!info.is_object()) continue;
+        if (!info.is_object() || !info.has("dtype") ||
+            !info.has("shape") || !info.has("data_offsets")) {
+            log_error("[safetensors] incomplete tensor metadata for " + name);
+            return false;
+        }
+
         SafeTensorInfo ti;
-        ti.name  = name;
+        ti.name = name;
         ti.dtype = info.at("dtype").as_string();
         const Json& shape = info.at("shape");
-        if (shape.is_array()) {
-            for (const Json& d : shape.elements()) ti.shape.push_back(d.as_int());
+        if (!shape.is_array()) {
+            log_error("[safetensors] shape is not an array for " + name);
+            return false;
         }
+        uint64_t numel = 1;
+        for (const Json& d : shape.elements()) {
+            const i64 dim = d.as_int();
+            if (dim < 0) {
+                log_error("[safetensors] negative tensor dimension for " + name);
+                return false;
+            }
+            const uint64_t ud = static_cast<uint64_t>(dim);
+            if (ud != 0 && numel > (std::numeric_limits<uint64_t>::max)() / ud) {
+                log_error("[safetensors] tensor element count overflow for " + name);
+                return false;
+            }
+            numel *= ud;
+            ti.shape.push_back(dim);
+        }
+
         const Json& offs = info.at("data_offsets");
-        if (offs.is_array() && offs.size() == 2) {
-            ti.begin = static_cast<uint64_t>(offs[0].as_int());
-            ti.end   = static_cast<uint64_t>(offs[1].as_int());
-        } else {
+        if (!offs.is_array() || offs.size() != 2) {
             log_error("[safetensors] bad data_offsets for " + name);
             return false;
         }
-        if (ti.begin > ti.end || ti.end > file_size_ - 8 - header_len) {
+        const i64 begin = offs[0].as_int();
+        const i64 end = offs[1].as_int();
+        if (begin < 0 || end < 0) {
+            log_error("[safetensors] negative data_offsets for " + name);
+            return false;
+        }
+        ti.begin = static_cast<uint64_t>(begin);
+        ti.end = static_cast<uint64_t>(end);
+        if (ti.begin > ti.end || ti.end > data_size) {
             log_error("[safetensors] " + name + " has invalid data_offsets");
             return false;
         }
-        tensors_.emplace(name, std::move(ti));
+
+        const size_t elem_bytes = ti.dtype == "F32" ? 4u
+                                : (ti.dtype == "F16" || ti.dtype == "BF16") ? 2u : 0u;
+        if (elem_bytes != 0 &&
+            (numel > (std::numeric_limits<uint64_t>::max)() / elem_bytes ||
+             ti.end - ti.begin != numel * elem_bytes)) {
+            log_error("[safetensors] shape/data size mismatch for " + name);
+            return false;
+        }
+
+        ranges.push_back({ti.begin, ti.end, name});
+        if (!tensors_.emplace(name, std::move(ti)).second) {
+            log_error("[safetensors] duplicate tensor name: " + name);
+            return false;
+        }
+    }
+
+    std::sort(ranges.begin(), ranges.end(),
+              [](const Range& a, const Range& b) {
+                  return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+              });
+    uint64_t previous_end = 0;
+    for (const Range& range : ranges) {
+        if (range.begin < previous_end) {
+            log_error("[safetensors] overlapping tensor data ranges at " + range.name);
+            tensors_.clear();
+            return false;
+        }
+        previous_end = range.end;
     }
 
     data_ = base + 8 + header_len;
@@ -103,7 +166,7 @@ Tensor SafeTensorsFile::read_f32(const std::string& name) const {
     uint64_t numel = 1;
     bool bad_shape = false;
     for (i64 d : ti->shape) {
-        if (d <= 0) { bad_shape = true; break; }
+        if (d < 0) { bad_shape = true; break; }
         const uint64_t ud = static_cast<uint64_t>(d);
         if (numel > maxv / ud) { bad_shape = true; break; }
         numel *= ud;
@@ -129,11 +192,17 @@ Tensor SafeTensorsFile::read_f32(const std::string& name) const {
     if (ti->dtype == "F32") {
         std::memcpy(dst, src, n * 4);
     } else if (ti->dtype == "F16") {
-        const u16* h = reinterpret_cast<const u16*>(src);
-        for (size_t i = 0; i < n; ++i) dst[i] = fp16_to_fp32(h[i]);
+        for (size_t i = 0; i < n; ++i) {
+            u16 bits = 0;
+            std::memcpy(&bits, src + i * sizeof(u16), sizeof(bits));
+            dst[i] = fp16_to_fp32(bits);
+        }
     } else {
-        const u16* b = reinterpret_cast<const u16*>(src);
-        for (size_t i = 0; i < n; ++i) dst[i] = bf16_to_fp32(b[i]);
+        for (size_t i = 0; i < n; ++i) {
+            u16 bits = 0;
+            std::memcpy(&bits, src + i * sizeof(u16), sizeof(bits));
+            dst[i] = bf16_to_fp32(bits);
+        }
     }
     return out;
 }

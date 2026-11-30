@@ -1384,6 +1384,11 @@ double Generator::score_tokens(const std::vector<i32>& tokens, const std::vector
             const int pos = start + i;
             if (pos + 1 >= T) break;
             bool supervised = !mask || (*mask)[static_cast<size_t>(pos) + 1];
+            if (supervised && segment_ids) {
+                const i32 current_segment = (*segment_ids)[static_cast<size_t>(pos)];
+                const i32 next_segment = (*segment_ids)[static_cast<size_t>(pos) + 1];
+                supervised = current_segment >= 0 && current_segment == next_segment;
+            }
             if (supervised) tgt[static_cast<size_t>(i)] = tokens[static_cast<size_t>(pos) + 1];
         }
 
