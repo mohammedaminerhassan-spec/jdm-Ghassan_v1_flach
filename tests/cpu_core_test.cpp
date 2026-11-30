@@ -5,9 +5,12 @@
 #include "quantization/quant_train.h"
 #include "projector/image_video_loader.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <limits>
