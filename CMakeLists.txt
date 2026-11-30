@@ -452,7 +452,7 @@ if(GAI_HAVE_CUDA)
     endif()
 
     if(EXISTS ${CMAKE_SOURCE_DIR}/tools/optimizer_bench.cpp)
-        add_executable(gai_optimizer_bench tools/optimizer_bench.cpp)
+        add_executable(gai_optimizer_bench tools/optimizer_bench.cpp tools/cli_common.cpp)
         target_link_libraries(gai_optimizer_bench PRIVATE gai_core)
         gai_apply_cxx_flags(gai_optimizer_bench)
     endif()
