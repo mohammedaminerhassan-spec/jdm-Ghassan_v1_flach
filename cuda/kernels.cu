@@ -64,7 +64,8 @@ static thread_local std::vector<NormDeviceSpan> g_norm_cached_descs;
 
 static void* ensure_desc_workspace(void*& ptr, size_t& capacity,
                                    int& allocated_device, size_t bytes,
-                                   const char* label) {
+                                   bool& storage_changed, const char* label) {
+    storage_changed = false;
     if (bytes == 0) return nullptr;
     int current_device = -1;
     CU_CHECK(cudaGetDevice(&current_device));
@@ -73,6 +74,7 @@ static void* ensure_desc_workspace(void*& ptr, size_t& capacity,
         ptr = nullptr;
         capacity = 0;
         allocated_device = -1;
+        storage_changed = true;
     }
     if (bytes > capacity || !ptr) {
         void* fresh = nullptr;
@@ -81,6 +83,7 @@ static void* ensure_desc_workspace(void*& ptr, size_t& capacity,
         ptr = fresh;
         capacity = bytes;
         allocated_device = current_device;
+        storage_changed = true;
     }
     (void)label;
     return ptr;
@@ -1759,13 +1762,15 @@ void adamw_step_multi(const std::vector<ops::AdamWParamView>& params,
     GAI_CHECK(g_adamw_host_descs.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
               "adamw_step_multi: active parameter count exceeds INT_MAX");
     const size_t bytes = g_adamw_host_descs.size() * sizeof(AdamWDeviceParam);
+    bool adamw_storage_changed = false;
     auto* device_params = static_cast<AdamWDeviceParam*>(ensure_desc_workspace(
         g_adamw_descs, g_adamw_descs_bytes, g_adamw_descs_device,
-        bytes, "AdamW descriptor table"));
+        bytes, adamw_storage_changed, "AdamW descriptor table"));
     // Parameter/gradient/moment storage addresses are stable for the lifetime
     // of an optimizer. Avoid re-uploading an identical descriptor table every
     // step; refresh it only when the model's storage layout changes.
-    if (!same_adamw_descs(g_adamw_host_descs, g_adamw_cached_descs)) {
+    if (adamw_storage_changed ||
+        !same_adamw_descs(g_adamw_host_descs, g_adamw_cached_descs)) {
         CU_CHECK(cudaMemcpy(device_params, g_adamw_host_descs.data(),
                            bytes, cudaMemcpyHostToDevice));
         g_adamw_cached_descs.assign(g_adamw_host_descs.begin(),
@@ -1922,10 +1927,12 @@ double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& par
     GAI_CHECK(total_blocks <= static_cast<i64>(std::numeric_limits<int>::max()) * 1024,
               "global_sq_norm_multi: partial count is unreasonable");
     const size_t desc_bytes = g_norm_host_descs.size() * sizeof(NormDeviceSpan);
+    bool norm_storage_changed = false;
     auto* device_spans = static_cast<NormDeviceSpan*>(ensure_desc_workspace(
         g_norm_descs, g_norm_descs_bytes, g_norm_descs_device,
-        desc_bytes, "gradient-norm descriptor table"));
-    if (!same_norm_descs(g_norm_host_descs, g_norm_cached_descs)) {
+        desc_bytes, norm_storage_changed, "gradient-norm descriptor table"));
+    if (norm_storage_changed ||
+        !same_norm_descs(g_norm_host_descs, g_norm_cached_descs)) {
         CU_CHECK(cudaMemcpy(device_spans, g_norm_host_descs.data(),
                            desc_bytes, cudaMemcpyHostToDevice));
         g_norm_cached_descs.assign(g_norm_host_descs.begin(),
