@@ -426,22 +426,24 @@ foreach(t ghassan-ai gai_train gai_data)
     gai_apply_cxx_flags(${t})
 endforeach()
 
-# Build a small parity harness so tiled CUDA attention can be checked against
-# the CPU online-softmax reference on an actual CUDA device (e.g. Kaggle T4).
+# Build CUDA attention parity independently; it must not depend on an
+# unrelated optional CUDA parity test file being present.
 if(GAI_HAVE_CUDA)
     enable_testing()
-    if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cuda_attention_test.cpp AND EXISTS ${CMAKE_SOURCE_DIR}/tests/cuda_parity_test.cpp)
+    if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cuda_attention_test.cpp)
         add_executable(gai_cuda_attention_test tests/cuda_attention_test.cpp)
         target_link_libraries(gai_cuda_attention_test PRIVATE gai_core)
         gai_apply_cxx_flags(gai_cuda_attention_test)
         add_test(NAME cuda_attention_parity COMMAND gai_cuda_attention_test)
+        set_tests_properties(cuda_attention_parity PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
+    if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cuda_parity_test.cpp)
         add_executable(gai_cuda_parity_test tests/cuda_parity_test.cpp)
         target_link_libraries(gai_cuda_parity_test PRIVATE gai_core)
         gai_apply_cxx_flags(gai_cuda_parity_test)
         add_test(NAME cuda_parity COMMAND gai_cuda_parity_test)
-    else()
-        message(STATUS "[ghassan-ai] CUDA parity tests not present; CPU regression suite remains mandatory")
+        set_tests_properties(cuda_parity PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cuda_optimizer_test.cpp)

@@ -22,9 +22,10 @@ namespace cpu {
 // Key idea: process K/V in BLOCKS → never materialise the full T×T score matrix.
 // Memory: O(T·hd) instead of O(T²) — critical for long contexts.
 //
-// For training: when probs != nullptr we fall back to the standard kernel
-// (we need the full attention matrix for the backward pass).
-// For inference / eval (probs == nullptr): always use Flash-style.
+// When probs == nullptr, forward uses online softmax and does not retain a
+// T×T matrix. Training backward recomputes row probabilities from Q/K and the
+// saved attention output, so the full matrix is not required.
+// Materialize probabilities only for callers that explicitly request them.
 // ══════════════════════════════════════════════════════════════════════════════
 
 // Block size: chosen to fit one KV block in L1/L2 cache.

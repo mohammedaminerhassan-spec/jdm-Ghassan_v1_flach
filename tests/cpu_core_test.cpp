@@ -184,9 +184,8 @@ int main() {
     check_asymmetric_round_trip({0.0f, 0.0f, 0.0f},
                                 "INT8 asymmetric zero constant failed");
 
-    // The attention backward scratch is consumed in-place: dV uses P first,
-    // then backward overwrites P with dS. Verify masked/windowed gradients
-    // against finite differences to protect that workspace reuse.
+    // Recompute attention backward retains no T×T probability scratch.
+    // Verify packed/windowed dQ, dK and dV against finite differences.
     {
         constexpr int B = 1, T = 4, H = 2, KV = 1, HD = 2;
         constexpr float scale = 0.7f, eps = 2e-3f;
