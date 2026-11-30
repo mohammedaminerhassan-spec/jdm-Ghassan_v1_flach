@@ -240,9 +240,10 @@ void attention_forward_kv_ex(const float* q, const void* k, const void* v, bool 
                              float* out, int B, int Tq, int Tk, int H, int KV, int hd,
                              int q_pos_offset, float scale, int window);
 void attention_backward_ex(const float* q, const float* k, const float* v,
-                           float* probs, const float* dout,
+                           const float* attn_out, const float* dout,
                            float* dq, float* dk, float* dv,
-                           int B, int T, int H, int KV, int hd, float scale, int window);
+                           int B, int T, int H, int KV, int hd, float scale, int window,
+                           const i32* segment_ids = nullptr);
 void attention_decode_ring(const float* q, const float* kcache, const float* vcache,
                            float* out, int H, int KV, int hd, int ring_start,
                            int pinned_prefix, int cur_len, int cache_max,
