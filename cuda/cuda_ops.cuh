@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/common.h"
+#include "core/ops.h"
 #include "cuda/warp_primitives.cuh"
 #include "cuda/cuda_graphs.cuh"
 #include "cuda/cuda_memory_pool.cuh"
@@ -277,6 +278,9 @@ void free_sampling_workspace();
 void adamw_step(float* w, const float* g, float* m, float* v, i64 n,
                 float lr, float beta1, float beta2, float eps, float weight_decay,
                 float bc1, float bc2, float grad_scale);
+void adamw_step_multi(const std::vector<ops::AdamWParamView>& params,
+                      float lr, float beta1, float beta2, float eps,
+                      float bc1, float bc2, float grad_scale);
 
 void lion_step(float* w, const float* g, float* m, i64 n,
                float lr, float beta1, float beta2, float weight_decay,
