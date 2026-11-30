@@ -302,9 +302,12 @@ void ModelConfig::validate() const {
     const i64 hd_checked = static_cast<i64>(head_dim());
     GAI_CHECK(hd_checked > 0 && hd_checked % 2 == 0,
               "head_dim must be positive and even (RoPE pairs)");
-    GAI_CHECK(hd_checked <= std::numeric_limits<int>::max() / num_heads &&
-              hd_checked <= std::numeric_limits<int>::max() / num_kv_heads,
-              "attention q_dim/kv_dim exceed the supported int range");
+    const i64 q_dim_checked = hd_checked * num_heads;
+    const i64 kv_dim_checked = hd_checked * num_kv_heads;
+    GAI_CHECK(q_dim_checked <= std::numeric_limits<int>::max() &&
+              kv_dim_checked <= std::numeric_limits<int>::max() &&
+              q_dim_checked + 2 * kv_dim_checked <= std::numeric_limits<int>::max(),
+              "attention q_dim/kv_dim/fused qkv dimension exceed the supported int range");
     GAI_CHECK(intermediate_size > 0, "intermediate_size must be > 0");
     GAI_CHECK(max_seq_len > 0, "max_seq_len must be > 0");
     GAI_CHECK(std::isfinite(rope_theta) && rope_theta > 0.0f, "rope_theta must be finite and > 0");
