@@ -85,7 +85,7 @@ public:
     bool has_byte_map() const { return byte_map_valid_; }
     const std::array<i32, 256>& byte_map() const { return byte_to_id_; }
     i32 byte_id(u8 b) const {
-        return byte_map_valid_ ? byte_to_id_[b] : -1;
+        return byte_to_id_[b];
     }
     const std::vector<int>& missing_bytes() const { return missing_bytes_; }
 
