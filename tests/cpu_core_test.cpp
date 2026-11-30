@@ -219,6 +219,13 @@ int main() {
         ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
                                   out.f32(), nullptr, B, T, H, KV, HD,
                                   scale, 2, segments);
+        Tensor reference_out({B * T * H * HD}, DType::F32, Device::CPU);
+        Tensor reference_probs({B * H * T * T}, DType::F32, Device::CPU);
+        ops::attention_forward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
+                                  reference_out.f32(), reference_probs.f32(),
+                                  B, T, H, KV, HD, scale, 2, segments);
+        require(rmse(out.f32(), reference_out.f32(), out.numel()) < 1e-6,
+                "CPU online-softmax output differs from materialized attention reference");
         dq.zero_(); dk.zero_(); dv.zero_();
         ops::attention_backward_ex(Device::CPU, q.f32(), k.f32(), v.f32(),
                                    out.f32(), dout.f32(), dq.f32(), dk.f32(), dv.f32(),

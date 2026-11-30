@@ -39,7 +39,8 @@ static void flash_attn_head(
         const float* k_bkv,  // [T, hd]  — key for this (b, kvh)
         const float* v_bkv,  // [T, hd]  — value for this (b, kvh)
         float*       o_bh,   // [T, hd]  — output for this (b,h)
-        int T, int hd, float scale, int window,
+        int T, int hd, int q_stride, int kv_stride, int out_stride,
+        float scale, int window,
         const i32* seg_b,    // [T] segment ids for batch b (nullable)
         int t_query)         // which query token (-1 = all tokens)
 {
@@ -47,8 +48,8 @@ static void flash_attn_head(
     const int t_end   = (t_query >= 0) ? t_query + 1 : T;
 
     for (int tq = t_start; tq < t_end; ++tq) {
-        const float* qh = q_bh + static_cast<size_t>(tq) * hd;
-        float*       oh = o_bh + static_cast<size_t>(tq) * hd;
+        const float* qh = q_bh + static_cast<size_t>(tq) * q_stride;
+        float*       oh = o_bh + static_cast<size_t>(tq) * out_stride;
 
         // Online softmax state
         float m = -std::numeric_limits<float>::infinity();  // running max
@@ -75,7 +76,7 @@ static void flash_attn_head(
                         continue;
                     }
                 }
-                s_buf[j - jb] = dot_f32(qh, k_bkv + static_cast<size_t>(j) * hd, hd) * scale;
+                s_buf[j - jb] = dot_f32(qh, k_bkv + static_cast<size_t>(j) * kv_stride, hd) * scale;
                 m_new = std::max(m_new, s_buf[j - jb]);
             }
 
@@ -95,7 +96,7 @@ static void flash_attn_head(
             for (int j = jb; j < jb_end; ++j) {
                 const float ej = std::exp(s_buf[j - jb] - m);
                 lse += ej;
-                axpy_f32(oh, v_bkv + static_cast<size_t>(j) * hd, ej, hd);
+                axpy_f32(oh, v_bkv + static_cast<size_t>(j) * kv_stride, ej, hd);
             }
         }
 
@@ -205,11 +206,12 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
             const i32* seg_b = segment_ids ? segment_ids + static_cast<size_t>(b) * T : nullptr;
 
             flash_attn_head(
-                q   + static_cast<size_t>(b) * qs  + static_cast<size_t>(h)   * T * hd,   // [T,hd]
-                k   + static_cast<size_t>(b) * kvs + static_cast<size_t>(kvh) * T * hd,   // [T,hd]
-                v   + static_cast<size_t>(b) * kvs + static_cast<size_t>(kvh) * T * hd,   // [T,hd]
-                out + static_cast<size_t>(b) * qs  + static_cast<size_t>(h)   * T * hd,   // [T,hd]
-                T, hd, scale, window, seg_b, -1);
+                q   + static_cast<size_t>(b) * qs  + static_cast<size_t>(h) * hd,
+                k   + static_cast<size_t>(b) * kvs + static_cast<size_t>(kvh) * hd,
+                v   + static_cast<size_t>(b) * kvs + static_cast<size_t>(kvh) * hd,
+                out + static_cast<size_t>(b) * qs  + static_cast<size_t>(h) * hd,
+                T, hd, H * hd, KV * hd, H * hd,
+                scale, window, seg_b, -1);
         }
         return;
     }
