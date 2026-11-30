@@ -22,6 +22,7 @@ void linear_backward_half(const float* x, const u16* w, const float* dy,
 
 void add(const float* a, const float* b, float* out, i64 n);
 void add_inplace(float* a, const float* b, i64 n);
+void muon_ns_update(float* x, const float* y, float alpha, float beta, i64 n);
 void add_bias(const float* b, float* y, i64 rows, int cols);
 void bias_backward(const float* dy, float* db, i64 rows, int cols);
 void scale_inplace(float* a, float s, i64 n);
