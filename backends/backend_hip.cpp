@@ -122,8 +122,8 @@ __global__ void k_flash_attn_hip(
     __syncthreads();
 
     // Write normalised output
-    if (threadIdx.x < hd) {
-        oh[threadIdx.x] = acc[threadIdx.x] / lse;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        oh[d] = acc[d] / lse;
     }
 }
 
