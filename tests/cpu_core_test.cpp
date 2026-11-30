@@ -165,13 +165,13 @@ int main() {
         quant::QuantizedTensor packed = quant::quantize(input, asym_cfg);
         Tensor restored = quant::dequantize(packed);
         require(restored.defined() && restored.numel() == input.numel(), message);
+        const auto bounds = std::minmax_element(values.begin(), values.end());
+        const float range = *bounds.second - *bounds.first;
+        const float tolerance = range > 0.0f
+            ? (range * (0.51f / 255.0f) + 1e-6f) : 1e-5f;
         for (i64 i = 0; i < input.numel(); ++i) {
             const float expected = input.f32()[i];
             const float actual = restored.f32()[i];
-            const auto bounds = std::minmax_element(values.begin(), values.end());
-            const float range = *bounds.second - *bounds.first;
-            const float tolerance = range > 0.0f
-                ? (range * (0.51f / 255.0f) + 1e-6f) : 1e-5f;
             require(std::isfinite(actual) && std::fabs(actual - expected) <= tolerance,
                     message);
         }

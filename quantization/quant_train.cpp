@@ -326,8 +326,6 @@ QuantizedTensor quantize_with_scales(const Tensor& src_fp32, const Tensor& scale
               "quantize_with_scales: asymmetric INT8 requires minimum-anchor metadata; use quantize()");
     GAI_CHECK(scales.defined() && scales.dtype() == DType::F32,
               "quantize_with_scales: scales must be a defined FP32 tensor");
-    GAI_CHECK(config.mode != QuantMode::INT8_ASYMMETRIC,
-              "quantize_with_scales: asymmetric INT8 requires min/max-derived zero point");
 
     const Device destination = src_fp32.device();
     Tensor host = host_copy(src_fp32);
@@ -393,15 +391,8 @@ void update_quantization_scales(const Tensor& src_fp32, Tensor& scales,
         const float max_abs = compute_max_abs(host.f32(),
                                               static_cast<i64>(c) * per_channel,
                                               per_channel);
-        if (config.mode == QuantMode::INT8_ASYMMETRIC) {
-            GAI_CHECK(channels == 1, "asymmetric INT8 is per-tensor only");
-            const float minimum = *std::min_element(host.f32(), host.f32() + n);
-            const float maximum = *std::max_element(host.f32(), host.f32() + n);
-            host_scales.f32()[c] = maximum > minimum ? 255.0f / (maximum - minimum) : 1.0f;
-        } else {
-            host_scales.f32()[c] = max_abs > 0.0f
-                ? quant_scale_max(config.mode) / max_abs : 1.0f;
-        }
+        host_scales.f32()[c] = max_abs > 0.0f
+            ? quant_scale_max(config.mode) / max_abs : 1.0f;
     }
     if (scales.device() == Device::CPU) scales.copy_from(host_scales);
     else scales.copy_from(host_scales.to(scales.device()));

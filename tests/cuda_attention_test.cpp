@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 namespace {
 void require(bool ok, const char* message) {
@@ -77,7 +78,7 @@ void run_case(int hd, bool packed) {
     }
 
     Tensor cpu_out({q_count}, DType::F32, Device::CPU);
-    Tensor gpu_out = cpu_out.to(Device::CUDA);
+    Tensor gpu_out({q_count}, DType::F32, Device::CUDA);
     require(cpu_out.defined() && gpu_out.defined(),
             "attention output allocation failed");
 
@@ -104,9 +105,9 @@ void run_case(int hd, bool packed) {
     Tensor cpu_dq({q_count}, DType::F32, Device::CPU);
     Tensor cpu_dk({kv_count}, DType::F32, Device::CPU);
     Tensor cpu_dv({kv_count}, DType::F32, Device::CPU);
-    Tensor gpu_dq = cpu_dq.to(Device::CUDA);
-    Tensor gpu_dk = cpu_dk.to(Device::CUDA);
-    Tensor gpu_dv = cpu_dv.to(Device::CUDA);
+    Tensor gpu_dq({q_count}, DType::F32, Device::CUDA);
+    Tensor gpu_dk({kv_count}, DType::F32, Device::CUDA);
+    Tensor gpu_dv({kv_count}, DType::F32, Device::CUDA);
     require(gpu_dq.defined() && gpu_dk.defined() && gpu_dv.defined(),
             "gradient allocation failed");
     cpu_dq.zero_(); cpu_dk.zero_(); cpu_dv.zero_();

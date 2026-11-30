@@ -654,12 +654,13 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
     GAI_CHECK(H % KV == 0, "cuda attention_ex: H must be a multiple of KV");
     GAI_CHECK(static_cast<size_t>(B) * H <= static_cast<size_t>(INT_MAX),
               "cuda attention_ex: B*H exceeds INT_MAX");
-    {
+    if (probs != nullptr) {
+        // Only the explicit probability-materialization path needs a T*T buffer.
         const size_t bh = static_cast<size_t>(B) * H;
         const size_t tt = static_cast<size_t>(T) * T;
         GAI_CHECK(tt != 0 && bh <= (std::numeric_limits<size_t>::max)() / tt &&
                   bh * tt <= (std::numeric_limits<size_t>::max)() / sizeof(float),
-                  "cuda attention_ex: score workspace overflow");
+                  "cuda attention_ex: materialized probability workspace overflow");
     }
     // Fast path: tiled online-softmax when probabilities are not requested.
     // Packed-sequence masks are applied inside the same kernel; no [B,H,T,T]
