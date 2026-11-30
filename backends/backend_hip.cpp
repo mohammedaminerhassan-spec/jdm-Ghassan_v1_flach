@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#include <cmath>
 
 namespace gai {
 namespace hip_backend {
@@ -67,9 +68,9 @@ void gemm_fp16(int M, int N, int K, float alpha,
 // ── Attention kernel: warp-parallel softmax (warpSize=64 on RDNA) ────────────
 // Each wavefront (64 threads) handles one query token.
 __global__ void k_flash_attn_hip(
-        const float* __restrict__ q,   // [B, H, T, hd]
-        const float* __restrict__ k_,  // [B, KV, T, hd]
-        const float* __restrict__ v_,  // [B, KV, T, hd]
+        const float* __restrict__ q,   // [B, T, H, hd]
+        const float* __restrict__ k_,  // [B, T, KV, hd]
+        const float* __restrict__ v_,  // [B, T, KV, hd]
         float*       __restrict__ out, // [B, H, T, hd]
         int T, int H, int KV, int hd, float scale, int B)
 {
@@ -87,8 +88,9 @@ __global__ void k_flash_attn_hip(
     const size_t kvs = static_cast<size_t>(T) * KV * hd;
 
     const float* qh = q   + b * qs  + (static_cast<size_t>(tq) * H  + h)   * hd;
-    const float* kh = k_  + b * kvs + static_cast<size_t>(kvh) * T * hd;
-    const float* vh = v_  + b * kvs + static_cast<size_t>(kvh) * T * hd;
+    // Q/K/V use token-major model storage: [B,T,heads,hd].
+    const float* kh = k_  + b * kvs + static_cast<size_t>(kvh) * hd;
+    const float* vh = v_  + b * kvs + static_cast<size_t>(kvh) * hd;
     float*       oh = out + b * qs  + (static_cast<size_t>(tq) * H  + h)   * hd;
 
     // Online softmax per token (causal). Use an explicit shared-memory
@@ -103,13 +105,13 @@ __global__ void k_flash_attn_hip(
         acc[d] = 0.0f;
     __syncthreads();
 
-    float m = -1e30f, lse = 0.f;
+    float m = -INFINITY, lse = 0.f;
 
     for (int j = 0; j <= tq; ++j) {
         // Each worker computes a partial dot product over its strided dims.
         float partial = 0.0f;
         for (int d = tid; d < hd; d += blockDim.x)
-            partial = fmaf(qh[d], kh[j * hd + d], partial);
+            partial = fmaf(qh[d], kh[static_cast<size_t>(j) * KV * hd + d], partial);
         dot_smem[tid] = partial;
         __syncthreads();
 
@@ -128,7 +130,7 @@ __global__ void k_flash_attn_hip(
         const float beta = expf(dot - m_new);
         lse = lse * alpha + beta;
         for (int d = tid; d < hd; d += blockDim.x)
-            acc[d] = acc[d] * alpha + beta * vh[j * hd + d];
+            acc[d] = acc[d] * alpha + beta * vh[static_cast<size_t>(j) * KV * hd + d];
         m = m_new;
     }
     __syncthreads();
@@ -143,9 +145,14 @@ void attention_forward_hip(
         const float* q, const float* k, const float* v, float* out,
         int B, int T, int H, int KV, int hd, float scale)
 {
-    dim3 grid(B * H, T);
-    dim3 block(WARP_SIZE); // one wavefront per token
-    size_t shmem_size = static_cast<size_t>(hd + WARP_SIZE) * sizeof(float);
+    GAI_CHECK(q && k && v && out, "HIP attention: null tensor");
+    GAI_CHECK(B > 0 && T > 0 && H > 0 && KV > 0 && H % KV == 0 &&
+              hd > 0 && std::isfinite(scale),
+              "HIP attention: invalid geometry or scale");
+    dim3 grid(static_cast<unsigned>(B * H), static_cast<unsigned>(T));
+    dim3 block(WARP_SIZE); // 64 logical workers; reduction is wave-size independent
+    const size_t shmem_size =
+        static_cast<size_t>(hd + WARP_SIZE) * sizeof(float);
     hipLaunchKernelGGL(k_flash_attn_hip, grid, block, shmem_size, 0,
                        q, k, v, out, T, H, KV, hd, scale, B);
     HIP_CHECK(hipGetLastError());
