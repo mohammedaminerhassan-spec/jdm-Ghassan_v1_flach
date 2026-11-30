@@ -5,6 +5,7 @@
 #include <cublas_v2.h>
 #include <cfloat>
 #include <cmath>
+#include <limits>
 
 namespace gai {
 namespace cuda_ops {
@@ -168,6 +169,8 @@ __global__ void k_vit_spatial_pool_2x2(const float* __restrict__ in_patches,
 void layernorm_forward(const float* x, const float* w, const float* b,
                        float* y, int rows, int dim, float eps) {
     if (rows <= 0 || dim <= 0) return;
+    GAI_CHECK(x && y && std::isfinite(eps) && eps > 0.0f,
+              "vision layernorm: invalid pointers or epsilon");
     const int block = 256;
     const size_t smem = static_cast<size_t>(block) * 2 * sizeof(float);
     k_layernorm_forward<<<rows, block, smem>>>(x, w, b, y, rows, dim, eps);
@@ -176,6 +179,7 @@ void layernorm_forward(const float* x, const float* w, const float* b,
 
 void softmax_rows(float* x, int rows, int cols) {
     if (rows <= 0 || cols <= 0) return;
+    GAI_CHECK(x != nullptr, "vision softmax: null input");
     const int block = 256;
     const size_t smem = static_cast<size_t>(block) * sizeof(float);
     k_softmax_rows<<<rows, block, smem>>>(x, rows, cols);
@@ -184,9 +188,18 @@ void softmax_rows(float* x, int rows, int cols) {
 
 void vit_extract_patches(const float* pixels_chw, float* patches,
                          int image_size, int patch_size, int channels) {
+    GAI_CHECK(pixels_chw && patches, "vision patch extraction: null tensor");
+    GAI_CHECK(image_size > 0 && patch_size > 0 && patch_size <= image_size &&
+              image_size % patch_size == 0 && channels == 3,
+              "vision patch extraction: invalid image/patch/channel geometry");
     const int pps = image_size / patch_size;
-    const int total = pps * pps * channels * patch_size * patch_size;
-    if (total <= 0) return;
+    const u64 total64 = static_cast<u64>(pps) * static_cast<u64>(pps) *
+                        static_cast<u64>(channels) *
+                        static_cast<u64>(patch_size) *
+                        static_cast<u64>(patch_size);
+    GAI_CHECK(total64 > 0 && total64 <= static_cast<u64>(std::numeric_limits<int>::max()),
+              "vision patch extraction: flattened patch size exceeds INT_MAX");
+    const int total = static_cast<int>(total64);
     const int block = 256;
     const int grid = (total + block - 1) / block;
     k_vit_extract_patches<<<grid, block>>>(pixels_chw, patches, image_size, patch_size, channels, pps);
@@ -194,9 +207,14 @@ void vit_extract_patches(const float* pixels_chw, float* patches,
 }
 
 void vit_spatial_pool_2x2(const float* in_patches, float* out_pooled, int S, int D) {
+    GAI_CHECK(in_patches && out_pooled && S > 0 && (S % 2) == 0 && D > 0,
+              "vision spatial pool: invalid pointers or geometry");
     const int S_out = S / 2;
-    const int total = S_out * S_out * D;
-    if (total <= 0) return;
+    const u64 total64 = static_cast<u64>(S_out) * static_cast<u64>(S_out) *
+                        static_cast<u64>(D);
+    GAI_CHECK(total64 > 0 && total64 <= static_cast<u64>(std::numeric_limits<int>::max()),
+              "vision spatial pool: flattened tensor exceeds INT_MAX");
+    const int total = static_cast<int>(total64);
     const int block = 256;
     const int grid = (total + block - 1) / block;
     k_vit_spatial_pool_2x2<<<grid, block>>>(in_patches, out_pooled, S, D);
@@ -206,7 +224,19 @@ void vit_spatial_pool_2x2(const float* in_patches, float* out_pooled, int S, int
 void vit_attention_forward(const float* qkv, float* scores_buf, float* ctx,
                            int P, int H, int hd, float scale) {
     if (P <= 0 || H <= 0 || hd <= 0) return;
+    GAI_CHECK(qkv && scores_buf && ctx && std::isfinite(scale) && scale > 0.0f,
+              "vision attention: null tensor or invalid scale");
+    GAI_CHECK(H <= std::numeric_limits<int>::max() / hd,
+              "vision attention: hidden dimension overflow");
     const int D = H * hd;
+    GAI_CHECK(D <= std::numeric_limits<int>::max() / 3 &&
+              H <= std::numeric_limits<int>::max() / P,
+              "vision attention: QKV or softmax row count overflow");
+    const u64 score_elements = static_cast<u64>(H) *
+                               static_cast<u64>(P) *
+                               static_cast<u64>(P);
+    GAI_CHECK(score_elements <= (1ull << 28),
+              "vision attention: score matrix exceeds the 1 GiB safety budget");
     cublasHandle_t handle = reinterpret_cast<cublasHandle_t>(gai::cuda::cublas_handle());
 
     const float* Q0 = qkv;
