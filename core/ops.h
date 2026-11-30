@@ -330,7 +330,7 @@ void attention_forward_kv_ex(Device dev, const float* q, const void* k, const vo
                              float scale, int window);
 void attention_backward_ex(Device dev,
                            const float* q, const float* k, const float* v,
-                           const float* probs, const float* dout,
+                           float* probs, const float* dout,
                            float* dq, float* dk, float* dv,
                            int B, int T, int H, int KV, int hd, float scale, int window);
 
