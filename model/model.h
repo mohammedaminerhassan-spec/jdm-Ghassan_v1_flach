@@ -256,7 +256,6 @@ struct Activations {
     std::vector<Tensor> saved_qk_rms_k;
     std::vector<Tensor> saved_qk_raw_q;
     std::vector<Tensor> saved_qk_raw_k;
-    Tensor attn_probs_tmp;
     std::vector<Tensor> saved_attout;
     std::vector<Tensor> saved_xmid;
     std::vector<Tensor> saved_xb2;
