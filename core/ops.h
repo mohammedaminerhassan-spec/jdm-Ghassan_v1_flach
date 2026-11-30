@@ -358,6 +358,20 @@ void sce_acc_end(Device dev, double* out_loss_sum, i64* out_count);
 
 void moe_count_slots(Device dev, const i32* idx, float* acc, i64 NK, int ne);
 
+struct AdamWParamView {
+    float* weight = nullptr;
+    const float* grad = nullptr;
+    float* first_moment = nullptr;
+    float* second_moment = nullptr;
+    i64 numel = 0;
+    float weight_decay = 0.0f;
+};
+
+void adamw_step_multi(Device dev, const std::vector<AdamWParamView>& params,
+                      float lr, float beta1, float beta2, float eps,
+                      float bias_correction1, float bias_correction2,
+                      float grad_scale);
+
 void adamw_step(Device dev, float* w, const float* g, float* m, float* v,
                 i64 n, float lr, float beta1, float beta2, float eps,
                 float weight_decay, float bias_correction1, float bias_correction2,
