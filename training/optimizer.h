@@ -1,6 +1,9 @@
 #pragma once
 
 #include "model/model.h"
+#include "core/ops.h"
+#include <utility>
+#include <vector>
 
 namespace gai {
 
@@ -41,6 +44,9 @@ private:
     AdamWConfig cfg_;
     std::vector<Tensor> m_;
     std::vector<Tensor> v_;
+    // Reuse host descriptor vectors across steps to avoid repeated allocations.
+    std::vector<std::pair<const float*, i64>> grad_parts_;
+    std::vector<ops::AdamWParamView> update_params_;
     i64    t_ = 0;
     double last_grad_norm_ = 0.0;
 };
