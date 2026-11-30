@@ -10,10 +10,6 @@
 #include "quantization/quantize.h"
 #include "training/checkpoint.h"
 
-#ifdef GAI_CUDA
-#include "cuda/cuda_graphs.cuh"
-#endif
-
 #include <iostream>
 #include <fstream>
 #include <filesystem>
@@ -789,6 +785,9 @@ int main(int argc, char** argv) {
     if (cmd.empty() || args.flag("help") || cmd == "help") { usage(); return cmd.empty() ? 1 : 0; }
 
     try {
+        if (args.flag("cuda-graph")) {
+            GAI_FAIL("--cuda-graph is not available yet: CudaGraphRunner is not integrated into Generator decode");
+        }
         if (cmd == "chat")     return cmd_chat(args);
         if (cmd == "generate") return cmd_generate(args);
         if (cmd == "info")     return cmd_info(args);
