@@ -124,7 +124,6 @@ static void wr_config(std::ostream& o, const ModelConfig& c) {
     wr(o, tg); wr(o, tu); wr(o, td);
 }
 static bool rd_config_v16(std::istream& i, ModelConfig& c);
-static bool rd_config_v16(std::istream& i, ModelConfig& c);
 static bool rd_config_v17(std::istream& i, ModelConfig& c) {
     if (!rd_config_v16(i, c)) return false;
     if (!rd(i, c.lora_rank) || !rd(i, c.lora_alpha)) return false;
@@ -215,6 +214,11 @@ static bool rd_config_v15(std::istream& i, ModelConfig& c) {
     if (!rd(i, c.mamba_expand)) return false;
     u32 n_lt = 0;
     if (!rd(i, n_lt)) return false;
+    if (c.num_layers <= 0 || n_lt > 10000u ||
+        n_lt > static_cast<u32>(c.num_layers)) {
+        log_error("checkpoint layer_types count exceeds the model layer count");
+        return false;
+    }
     c.layer_types.resize(n_lt);
     for (u32 idx = 0; idx < n_lt; ++idx) {
         if (!rd(i, c.layer_types[idx])) return false;
@@ -297,6 +301,24 @@ static bool rd_loader_legacy(std::istream& i, DataLoader::State& s) {
     if (!rd(i, s.batches)) return false;
     return true;
 }
+
+static bool valid_train_state(const TrainState& s) {
+    if (s.step < 0 || s.tokens_seen < 0 || s.clean_steps < 0 || s.tok_vocab < 0)
+        return false;
+    if (!std::isfinite(s.best_val) || !std::isfinite(s.last_loss) ||
+        !std::isfinite(s.loss_scale) || s.loss_scale <= 0.0)
+        return false;
+    if (s.sched_total < 0 || s.sched_warmup < 0 ||
+        (s.sched_total > 0 && s.sched_warmup > s.sched_total) ||
+        !std::isfinite(s.sched_peak) || !std::isfinite(s.sched_min_ratio) ||
+        !std::isfinite(s.sched_decay_frac) ||
+        s.sched_min_ratio < 0.0f || s.sched_min_ratio > 1.0f ||
+        s.sched_decay_frac < 0.0f || s.sched_decay_frac > 1.0f ||
+        s.ddp_world < 1)
+        return false;
+    return true;
+}
+
 static bool arch_match(const ModelConfig& a, const ModelConfig& b, bool strict = false) {
 
     if (!(a.vocab_size == b.vocab_size && a.hidden_size == b.hidden_size &&
@@ -531,6 +553,23 @@ void Checkpoint::save(const std::string& path, const Model& model,
 }
 
 void Checkpoint::save(const CheckpointSnapshot& snapshot, const std::string& path) {
+    GAI_CHECK(snapshot.config.num_layers > 0,
+              "checkpoint snapshot has invalid model layer count");
+    GAI_CHECK(snapshot.weights.size() == snapshot.parameter_names.size(),
+              "checkpoint snapshot parameter count mismatch");
+    GAI_CHECK(snapshot.weights.size() <= 10000,
+              "checkpoint snapshot has an implausible parameter count");
+    GAI_CHECK(snapshot.moe_bias.size() <= static_cast<size_t>(snapshot.config.num_layers),
+              "checkpoint snapshot has more MoE-bias layers than model layers");
+    for (size_t i = 0; i < snapshot.parameter_names.size(); ++i) {
+        GAI_CHECK(!snapshot.parameter_names[i].empty() &&
+                  snapshot.parameter_names[i].size() <= 512,
+                  "checkpoint snapshot has an invalid parameter name");
+        GAI_CHECK(snapshot.weights[i].defined() &&
+                  snapshot.weights[i].dtype() == DType::F32 &&
+                  snapshot.weights[i].device() == Device::CPU,
+                  "checkpoint snapshots must contain CPU FP32 weights");
+    }
     fs::path p(path);
     if (p.has_parent_path()) fs::create_directories(p.parent_path());
     std::error_code pre_ec;
@@ -671,7 +710,10 @@ bool Checkpoint::load(const std::string& path, Model& model, AdamW* opt, TrainSt
         return false;
     }
 
-    if (!rd_state_prefix(f, state, version)) return false;
+    if (!rd_state_prefix(f, state, version) || !valid_train_state(state)) {
+        log_error("checkpoint contains a truncated or invalid training state");
+        return false;
+    }
 
     if (!read_moe_bias(f, model, version >= 10u)) return false;
     if (state.tok_vocab != 0 && state.tok_vocab != model.config().vocab_size) {
@@ -688,8 +730,13 @@ bool Checkpoint::load(const std::string& path, Model& model, AdamW* opt, TrainSt
     for (u64 i = 0; i < n; ++i) {
         u32 len = 0;
         if (!rd(f, len) || len > 512) return false;
+        if (len == 0) return false;
         std::string name(len, '\0');
         if (!f.read(name.data(), len)) return false;
+        if (!seen.insert(name).second) {
+            log_error("checkpoint contains duplicate parameter name: " + name);
+            return false;
+        }
         u64 ne = 0;
         if (!rd(f, ne)) return false;
         Parameter* pp = model.find_parameter(name);
@@ -804,7 +851,10 @@ bool Checkpoint::load(const std::string& path, Model& model, Lion* opt, TrainSta
         return false;
     }
 
-    if (!rd_state_prefix(f, state, version)) return false;
+    if (!rd_state_prefix(f, state, version) || !valid_train_state(state)) {
+        log_error("checkpoint contains a truncated or invalid training state");
+        return false;
+    }
     if (!read_moe_bias(f, model, version >= 10u)) return false;
     if (state.tok_vocab != 0 && state.tok_vocab != model.config().vocab_size) {
         log_error(strfmt("checkpoint vocab %d != model vocab %d; refusing resume",
@@ -820,8 +870,13 @@ bool Checkpoint::load(const std::string& path, Model& model, Lion* opt, TrainSta
     for (u64 i = 0; i < n; ++i) {
         u32 len = 0;
         if (!rd(f, len) || len > 512) return false;
+        if (len == 0) return false;
         std::string name(len, '\0');
         if (!f.read(name.data(), len)) return false;
+        if (!seen_lion.insert(name).second) {
+            log_error("checkpoint contains duplicate parameter name: " + name);
+            return false;
+        }
         u64 ne = 0;
         if (!rd(f, ne)) return false;
         Parameter* pp = model.find_parameter(name);
@@ -933,7 +988,10 @@ bool Checkpoint::load(const std::string& path, Model& model, Muon* opt, TrainSta
         return false;
     }
 
-    if (!rd_state_prefix(f, state, version)) return false;
+    if (!rd_state_prefix(f, state, version) || !valid_train_state(state)) {
+        log_error("checkpoint contains a truncated or invalid training state");
+        return false;
+    }
     if (!read_moe_bias(f, model, version >= 10u)) return false;
     if (state.tok_vocab != 0 && state.tok_vocab != model.config().vocab_size) {
         log_error(strfmt("checkpoint vocab %d != model vocab %d; refusing resume",
@@ -949,8 +1007,13 @@ bool Checkpoint::load(const std::string& path, Model& model, Muon* opt, TrainSta
     for (u64 i = 0; i < n; ++i) {
         u32 len = 0;
         if (!rd(f, len) || len > 512) return false;
+        if (len == 0) return false;
         std::string name(len, '\0');
         if (!f.read(name.data(), len)) return false;
+        if (!seen_muon.insert(name).second) {
+            log_error("checkpoint contains duplicate parameter name: " + name);
+            return false;
+        }
         u64 ne = 0;
         if (!rd(f, ne)) return false;
         Parameter* pp = model.find_parameter(name);
@@ -1050,7 +1113,10 @@ bool Checkpoint::peek(const std::string& path, ModelConfig& cfg, TrainState& sta
         if (!rd(f, cfg)) return false;
     }
 
-    rd_state_prefix(f, state, version);
+    if (!rd_state_prefix(f, state, version) || !valid_train_state(state)) {
+        log_error("[peek] truncated or invalid training state in " + path);
+        return false;
+    }
     return true;
 }
 
