@@ -60,6 +60,31 @@ const std::unordered_map<std::string, u8>& gpt2_byte_decoder() {
 void Tokenizer::build(const std::vector<std::string>& vocab,
                       const std::vector<std::pair<std::string, std::string>>& merges,
                       const VocabOptions& opts) {
+    GAI_CHECK(!vocab.empty() &&
+              vocab.size() <= static_cast<size_t>(std::numeric_limits<i32>::max()),
+              "tokenizer vocabulary must fit a positive int32 ID space");
+    GAI_CHECK(opts.pretok == PreTokKind::Gpt2 ||
+              opts.pretok == PreTokKind::Qwen ||
+              opts.pretok == PreTokKind::Granite,
+              "tokenizer has an unsupported pre-tokenizer kind");
+    GAI_CHECK(!opts.add_bos || (opts.bos_id >= 0 &&
+              static_cast<size_t>(opts.bos_id) < vocab.size()),
+              "tokenizer BOS is enabled but bos_id is outside the vocabulary");
+    GAI_CHECK(!opts.add_eos || (opts.eos_id >= 0 &&
+              static_cast<size_t>(opts.eos_id) < vocab.size()),
+              "tokenizer EOS is enabled but eos_id is outside the vocabulary");
+    auto valid_id = [&](i32 id) {
+        return id >= 0 && static_cast<size_t>(id) < vocab.size();
+    };
+    GAI_CHECK(opts.unk_id < 0 || valid_id(opts.unk_id),
+              "tokenizer unk_id is outside the vocabulary");
+    GAI_CHECK(opts.pad_id < 0 || valid_id(opts.pad_id),
+              "tokenizer pad_id is outside the vocabulary");
+    for (i32 id : opts.special_ids)
+        GAI_CHECK(valid_id(id), "tokenizer special token ID is outside the vocabulary");
+    for (i32 id : opts.added_ids)
+        GAI_CHECK(valid_id(id), "tokenizer added token ID is outside the vocabulary");
+
     vocab_ = vocab;
     finalize_index();
 
@@ -155,6 +180,10 @@ void Tokenizer::rebuild_byte_map() {
         byte_to_id_[static_cast<size_t>(b)] = it->second;
     }
     byte_map_valid_ = printable_ok;
+    if (!missing_bytes_.empty()) {
+        GAI_CHECK(unk_id_ >= 0 && static_cast<size_t>(unk_id_) < vocab_.size(),
+                  "tokenizer has missing byte entries but no valid unknown-token ID");
+    }
     digits_individual_ = detect_digits_individual();
 }
 
@@ -177,7 +206,12 @@ bool Tokenizer::detect_digits_individual() const {
 void Tokenizer::finalize_index() {
     token_ids_.clear();
     token_ids_.reserve(vocab_.size() * 2);
-    for (size_t i = 0; i < vocab_.size(); ++i) token_ids_[vocab_[i]] = static_cast<i32>(i);
+    for (size_t i = 0; i < vocab_.size(); ++i) {
+        const auto inserted = token_ids_.emplace(vocab_[i], static_cast<i32>(i));
+        GAI_CHECK(inserted.second,
+                  "tokenizer vocabulary contains a duplicate token string at ID " +
+                  std::to_string(i));
+    }
 }
 
 std::vector<std::pair<std::string, std::string>> Tokenizer::merge_pairs_ordered() const {
@@ -241,8 +275,12 @@ void Tokenizer::bpe_chunk(const std::string& piece, std::vector<i32>& out) const
     nodes.reserve(piece.size());
     for (size_t i = 0; i < piece.size(); ++i) {
         const u8 b = static_cast<u8>(piece[i]);
-        i32 id = byte_map_valid_ ? byte_to_id_[b] : -1;
+        // Preserve every byte mapping that exists. byte_map_valid_ only means
+        // that all printable bytes are present; it must not invalidate the
+        // entries that are available in a partially byte-mapped vocabulary.
+        i32 id = byte_to_id_[b];
         if (id < 0) id = unk_id_;
+        GAI_CHECK(id >= 0, "tokenizer cannot encode a byte and has no valid unknown token");
         nodes.push_back(Node{id, static_cast<int>(i) - 1,
                              (i + 1 < piece.size()) ? static_cast<int>(i) + 1 : -1, true});
     }
@@ -359,6 +397,7 @@ std::vector<Chunk> pre_tokenize_gpt2(const std::string& text, bool split_digits)
                 if (letter || number || other) {
                     size_t k = j;
                     while (k < n) {
+                        if (number && (k - j) >= 3) break;
                         const u32 c = cps[k];
                         const bool same = letter ? is_unicode_letter(c)
                                        : number ? is_unicode_number(c)
@@ -700,7 +739,7 @@ std::string Tokenizer::Stream::push(i32 id) {
                 break;
             }
         }
-        if (!ok) {
+        if (!ok || !utf8_is_complete(buf_.substr(i, static_cast<size_t>(len)))) {
             emit.append(kReplacement, 3);
             ++i;
             continue;
