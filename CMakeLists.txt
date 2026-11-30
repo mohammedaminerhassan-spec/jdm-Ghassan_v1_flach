@@ -449,12 +449,16 @@ if(GAI_HAVE_CUDA)
         target_link_libraries(gai_cuda_optimizer_test PRIVATE gai_core)
         gai_apply_cxx_flags(gai_cuda_optimizer_test)
         add_test(NAME cuda_optimizer_parity COMMAND gai_cuda_optimizer_test)
+        # GitHub-hosted Docker runners compile CUDA but do not expose a GPU.
+        # Report runtime parity as SKIPPED instead of a false PASS on CPU-only hosts.
+        set_tests_properties(cuda_optimizer_parity PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     if(EXISTS ${CMAKE_SOURCE_DIR}/tools/optimizer_bench.cpp)
         add_executable(gai_optimizer_bench tools/optimizer_bench.cpp tools/cli_common.cpp)
         target_link_libraries(gai_optimizer_bench PRIVATE gai_core)
         gai_apply_cxx_flags(gai_optimizer_bench)
+        add_test(NAME optimizer_bench_help COMMAND gai_optimizer_bench --help)
     endif()
 endif()
 
