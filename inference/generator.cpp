@@ -56,10 +56,21 @@ Generator::Generator(Model& model, const Tokenizer& tok, int max_context)
             kv_layers = 0;
             for (int lt : c.layer_types) if (lt != 0) ++kv_layers;
         }
+        GAI_CHECK(max_context_ > 0 && kv_layers >= 0 && c.kv_dim() > 0,
+                  "Generator: invalid KV cache geometry");
         const size_t kv_elem_bytes = sizeof(u16);
-        size_t need = 2ULL * static_cast<size_t>(kv_layers) *
-                      static_cast<size_t>(max_context_) *
-                      static_cast<size_t>(c.kv_dim()) * kv_elem_bytes;
+        size_t need = 1;
+        auto checked_mul = [&](size_t factor) {
+            GAI_CHECK(factor == 0 ||
+                      need <= (std::numeric_limits<size_t>::max)() / factor,
+                      "Generator: KV cache size overflows size_t");
+            need *= factor;
+        };
+        checked_mul(2u);
+        checked_mul(static_cast<size_t>(kv_layers));
+        checked_mul(static_cast<size_t>(max_context_));
+        checked_mul(static_cast<size_t>(c.kv_dim()));
+        checked_mul(kv_elem_bytes);
         if (dev == Device::CUDA && cuda_available()) {
 
 #ifdef GAI_CUDA
