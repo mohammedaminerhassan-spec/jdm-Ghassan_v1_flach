@@ -14,6 +14,7 @@ ModelParallelContext& model_parallel_context();
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
