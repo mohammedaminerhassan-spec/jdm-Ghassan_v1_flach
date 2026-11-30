@@ -84,10 +84,6 @@ struct ShardManager {
             writer->close();
             writer.reset();
         }
-        GAI_CHECK(!prefix.empty() && prefix.find('/') == std::string::npos &&
-                  prefix.find('\\') == std::string::npos &&
-                  prefix.find("..") == std::string::npos,
-                  "shard prefix must be a plain filename without path separators or '..'");
         char buf[32];
         std::snprintf(buf, sizeof(buf), "_%04d.gbin", shard_idx++);
         std::string path = (fs::path(out_dir) / (prefix + buf)).string();
@@ -101,6 +97,52 @@ struct ShardManager {
         }
     }
 };
+
+static bool valid_shard_prefix(const std::string& prefix) {
+    return !prefix.empty() &&
+           prefix.find('/') == std::string::npos &&
+           prefix.find('\\') == std::string::npos &&
+           prefix.find("..") == std::string::npos;
+}
+
+static bool remove_stale_shards(const std::string& dir, const std::string& prefix,
+                                std::string& error) {
+    if (!valid_shard_prefix(prefix)) {
+        error = "shard prefix must be a plain filename without path separators or '..'";
+        return false;
+    }
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) {
+            error = "cannot scan output directory: " + ec.message();
+            return false;
+        }
+        if (!entry.is_regular_file(ec)) {
+            if (ec) {
+                error = "cannot inspect output entry: " + ec.message();
+                return false;
+            }
+            continue;
+        }
+        const std::string name = entry.path().filename().string();
+        const std::string stem = prefix + "_";
+        if (name.size() <= stem.size() + 5 ||
+            name.compare(0, stem.size(), stem) != 0 ||
+            name.compare(name.size() - 5, 5, ".gbin") != 0)
+            continue;
+        const std::string suffix = name.substr(stem.size(), name.size() - stem.size() - 5);
+        if (suffix.empty() ||
+            !std::all_of(suffix.begin(), suffix.end(),
+                         [](unsigned char c) { return c >= '0' && c <= '9'; }))
+            continue;
+        fs::remove(entry.path(), ec);
+        if (ec) {
+            error = "cannot remove stale shard " + entry.path().string() + ": " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool read_csv_record(std::istream& in, char delim, std::string& out) {
     out.clear();
@@ -181,6 +223,19 @@ static int data_prep_main(int argc, char** argv) {
         std::cerr << "[-] Error: --val-split must be in [0, 1].\n";
         return 1;
     }
+    if (max_seq_len < 0) {
+        std::cerr << "[-] Error: --max-seq-len must be >= 0 (0 = unlimited).\n";
+        return 1;
+    }
+    if (mode != "auto" && mode != "pretrain" && mode != "sft") {
+        std::cerr << "[-] Error: --mode must be auto, pretrain, or sft.\n";
+        return 1;
+    }
+    if (!valid_shard_prefix(prefix) ||
+        (val_split > 0.0 && (!valid_shard_prefix(val_prefix) || val_prefix == prefix))) {
+        std::cerr << "[-] Error: train/validation prefixes must be safe, distinct plain names.\n";
+        return 1;
+    }
     const size_t min_chars       = static_cast<size_t>(min_chars_arg);
     const u64 seed               = args.num_u64("seed", 42ULL);
     const std::string text_col   = args.str("text-col");
@@ -253,6 +308,17 @@ static int data_prep_main(int argc, char** argv) {
     }
 
     std::cout << "[*] Selected mode: " << (sft_mode ? "SFT (loss-masked chat/instruct)" : "PRETRAIN (continuous text)") << "\n";
+
+    std::string cleanup_error;
+    if (!remove_stale_shards(out_dir, prefix, cleanup_error)) {
+        std::cerr << "[-] Error preparing train shard output: " << cleanup_error << "\n";
+        return 1;
+    }
+    if (val_split > 0.0 &&
+        !remove_stale_shards(out_dir, val_prefix, cleanup_error)) {
+        std::cerr << "[-] Error preparing validation shard output: " << cleanup_error << "\n";
+        return 1;
+    }
 
     ShardManager train_shards(out_dir, prefix, vocab_size, tk.fingerprint(), sft_mode, shard_tokens);
     std::unique_ptr<ShardManager> val_shards;
