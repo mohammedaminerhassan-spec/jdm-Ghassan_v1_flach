@@ -264,12 +264,21 @@ bool load_ppm_raw(const std::string& path, float* out, int C, int H, int W) {
 bool resize_bilinear_rgb(const uint8_t* src, int src_w, int src_h,
                          float* dst_chw, int dst_w, int dst_h,
                          bool keep_aspect_ratio) {
-    if (!src || !dst_chw || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+    if (!src || !dst_chw || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
         return false;
-    }
+
+    constexpr uint64_t kMaxImageBytes = 512ull << 20;
+    const uint64_t src_pixels = static_cast<uint64_t>(src_w) *
+                                static_cast<uint64_t>(src_h);
+    const uint64_t dst_pixels = static_cast<uint64_t>(dst_w) *
+                                static_cast<uint64_t>(dst_h);
+    if (src_pixels == 0 || dst_pixels == 0 ||
+        src_pixels > kMaxImageBytes / 3ull ||
+        dst_pixels > kMaxImageBytes / (3ull * sizeof(float)))
+        return false;
 
     const float inv255 = 1.0f / 255.0f;
-    const size_t plane_stride = static_cast<size_t>(dst_w) * dst_h;
+    const size_t plane_stride = static_cast<size_t>(dst_pixels);
     float* r_plane = dst_chw;
     float* g_plane = r_plane + plane_stride;
     float* b_plane = g_plane + plane_stride;
@@ -278,7 +287,7 @@ bool resize_bilinear_rgb(const uint8_t* src, int src_w, int src_h,
 #ifdef GAI_OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (int i = 0; i < dst_w * dst_h; ++i) {
+        for (size_t i = 0; i < plane_stride; ++i) {
             const size_t src_idx = static_cast<size_t>(i) * 3;
             r_plane[i] = static_cast<float>(src[src_idx + 0]) * inv255;
             g_plane[i] = static_cast<float>(src[src_idx + 1]) * inv255;
@@ -299,7 +308,7 @@ bool resize_bilinear_rgb(const uint8_t* src, int src_w, int src_h,
 #ifdef GAI_OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (int i = 0; i < dst_w * dst_h; ++i) {
+        for (size_t i = 0; i < plane_stride; ++i) {
             r_plane[i] = bg_color;
             g_plane[i] = bg_color;
             b_plane[i] = bg_color;
