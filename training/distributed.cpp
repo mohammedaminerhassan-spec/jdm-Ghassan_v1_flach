@@ -2,6 +2,8 @@
 #include "core/ops.h"
 
 #include <chrono>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -395,47 +397,53 @@ void DistributedContext::barrier() {
 
 DistributedContext::Config distributed_config_from_env(int default_world_size) {
     DistributedContext::Config cfg;
+    auto parse_int = [](const char* name, int fallback, int minimum, int maximum) -> int {
+        const char* raw = std::getenv(name);
+        if (!raw) return fallback;
+        GAI_CHECK(*raw != '\\0', std::string("[dist] ") + name + " must not be empty");
+        errno = 0;
+        char* end = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        GAI_CHECK(errno == 0 && end != raw && *end == '\\0' &&
+                  value >= minimum && value <= maximum,
+                  std::string("[dist] invalid ") + name + "='" + raw + "'");
+        return static_cast<int>(value);
+    };
+    auto first_env = [](std::initializer_list<const char*> names) -> const char* {
+        for (const char* name : names) {
+            const char* value = std::getenv(name);
+            if (value && *value) return name;
+        }
+        return nullptr;
+    };
 
-    if (const char* slurm_ntasks = std::getenv("SLURM_NTASKS")) {
-        cfg.world_size = std::atoi(slurm_ntasks);
-    }
-    if (const char* slurm_proc_id = std::getenv("SLURM_PROCID")) {
-        cfg.global_rank = std::atoi(slurm_proc_id);
-    }
-    if (const char* slurm_local_id = std::getenv("SLURM_LOCALID")) {
-        cfg.local_rank = std::atoi(slurm_local_id);
-    }
+    const char* world_name = first_env({"WORLD_SIZE", "SLURM_NTASKS",
+                                        "OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "MV2_COMM_WORLD_SIZE"});
+    const char* rank_name = first_env({"RANK", "SLURM_PROCID",
+                                       "OMPI_COMM_WORLD_RANK", "PMI_RANK", "MV2_COMM_WORLD_RANK"});
+    const char* local_name = first_env({"LOCAL_RANK", "SLURM_LOCALID",
+                                        "OMPI_COMM_WORLD_LOCAL_RANK", "MPI_LOCALRANKID",
+                                        "MV2_COMM_WORLD_LOCAL_RANK"});
 
-    if (const char* world_size = std::getenv("WORLD_SIZE")) {
-        cfg.world_size = std::atoi(world_size);
-    }
-    if (const char* rank = std::getenv("RANK")) {
-        cfg.global_rank = std::atoi(rank);
-    }
-    if (const char* local_rank = std::getenv("LOCAL_RANK")) {
-        cfg.local_rank = std::atoi(local_rank);
-    }
+    cfg.world_size = world_name ? parse_int(world_name, 1, 1, INT_MAX)
+                                : std::max(default_world_size, 1);
+    cfg.global_rank = rank_name ? parse_int(rank_name, 0, 0, INT_MAX) : 0;
+    cfg.local_rank = local_name ? parse_int(local_name, 0, 0, INT_MAX) : 0;
 
     if (const char* master_addr = std::getenv("MASTER_ADDR")) {
+        GAI_CHECK(*master_addr != '\\0', "[dist] MASTER_ADDR must not be empty");
         cfg.master_addr = master_addr;
     }
-    if (const char* master_port = std::getenv("MASTER_PORT")) {
-        cfg.master_port = std::atoi(master_port);
+    if (std::getenv("MASTER_PORT"))
+        cfg.master_port = parse_int("MASTER_PORT", cfg.master_port, 1, 65535);
+
+    GAI_CHECK(cfg.global_rank < cfg.world_size,
+              strfmt("[dist] RANK=%d must be smaller than WORLD_SIZE=%d",
+                     cfg.global_rank, cfg.world_size));
+    if (cfg.world_size > 1 && !rank_name) {
+        GAI_FAIL("[dist] WORLD_SIZE>1 but no rank variable is set. Use RANK, SLURM_PROCID, "
+                 "OMPI_COMM_WORLD_RANK, PMI_RANK or MV2_COMM_WORLD_RANK.");
     }
-
-    const bool have_world = (std::getenv("WORLD_SIZE") != nullptr) ||
-                            (std::getenv("SLURM_NTASKS") != nullptr);
-    if (cfg.world_size <= 0 || !have_world) cfg.world_size = 1;
-    if (cfg.global_rank < 0) cfg.global_rank = 0;
-    if (cfg.local_rank < 0) cfg.local_rank = 0;
-
-    if (cfg.world_size > 1 && !std::getenv("RANK") && !std::getenv("SLURM_PROCID")) {
-        GAI_FAIL("[dist] world_size=" + std::to_string(cfg.world_size) +
-                 " but neither RANK nor SLURM_PROCID is set: launch one process "
-                 "per GPU (e.g. RANK=0 LOCAL_RANK=0 WORLD_SIZE=2 and "
-                 "RANK=1 LOCAL_RANK=1 WORLD_SIZE=2).");
-    }
-
     return cfg;
 }
 
