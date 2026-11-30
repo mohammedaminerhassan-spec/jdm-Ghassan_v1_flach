@@ -18,9 +18,9 @@ void require(bool ok, const char* message) {
     }
 }
 
-double rmse(const float* a, const float* b, i64 n) {
+double rmse(const float* a, const float* b, gai::i64 n) {
     long double sum = 0.0L;
-    for (i64 i = 0; i < n; ++i) {
+    for (gai::i64 i = 0; i < n; ++i) {
         const long double d = static_cast<long double>(a[i]) -
                               static_cast<long double>(b[i]);
         sum += d * d;
