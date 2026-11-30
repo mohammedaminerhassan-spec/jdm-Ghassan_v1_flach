@@ -330,9 +330,10 @@ void attention_forward_kv_ex(Device dev, const float* q, const void* k, const vo
                              float scale, int window);
 void attention_backward_ex(Device dev,
                            const float* q, const float* k, const float* v,
-                           float* probs, const float* dout,
+                           const float* attn_out, const float* dout,
                            float* dq, float* dk, float* dv,
-                           int B, int T, int H, int KV, int hd, float scale, int window);
+                           int B, int T, int H, int KV, int hd, float scale, int window,
+                           const i32* segment_ids = nullptr);
 
 void attention_decode_ring(Device dev,
                            const float* q, const float* kcache, const float* vcache,
