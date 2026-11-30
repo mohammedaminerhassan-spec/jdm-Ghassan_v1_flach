@@ -30,7 +30,7 @@ struct QuantConfig {
 struct QuantizedTensor {
     Tensor data;
     Tensor scales;
-    Tensor zero_points;
+    Tensor zero_points; // INT8_ASYMMETRIC: FP32 minimum anchor (code -128)
     QuantConfig config;
     std::vector<int64_t> original_shape;
 
@@ -69,7 +69,7 @@ Tensor from_fp8_e5m2(const FP8Tensor& src);
 struct INT8Tensor {
     Tensor data;
     Tensor scale;
-    Tensor zero_point;
+    Tensor zero_point; // asymmetric: FP32 minimum anchor represented by code -128
     std::vector<int64_t> original_shape;
     bool per_channel = true;
 };

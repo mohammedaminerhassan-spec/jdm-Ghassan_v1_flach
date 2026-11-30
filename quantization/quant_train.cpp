@@ -195,38 +195,34 @@ QuantizedTensor quantize(const Tensor& src_fp32, const QuantConfig& config) {
         }
 
         float scale = 1.0f;
-        float zero_point = 0.0f;
+        // In asymmetric mode this metadata stores the real-valued minimum
+        // anchor. INT8 code -128 represents that minimum; this avoids forming
+        // a huge floating zero-point and then subtracting nearly equal values.
+        const float minimum_anchor = minimum;
         if (maximum > minimum) {
-            // Use double for finite FP32 endpoints: max-min can overflow FP32.
+            // Compute in double: finite FP32 endpoints can overflow when
+            // subtracted in FP32, and a narrow range can require a large scale.
             const double range = static_cast<double>(maximum) -
                                  static_cast<double>(minimum);
             const double inverse_step = 255.0 / range;
-            scale = static_cast<float>(std::min(
-                inverse_step,
-                static_cast<double>(std::numeric_limits<float>::max())));
-            GAI_CHECK(std::isfinite(scale) && scale > 0.0f,
-                      "INT8 asymmetric quantization produced an invalid scale");
-            // This is a floating affine offset, not an int8 zero-point. It may
-            // lie outside [-128,127] for one-sided positive/negative ranges.
-            const double offset = -128.0 -
-                static_cast<double>(minimum) * static_cast<double>(scale);
-            zero_point = static_cast<float>(offset);
-            GAI_CHECK(std::isfinite(zero_point),
-                      "INT8 asymmetric quantization produced a non-finite offset");
-        } else if (minimum != 0.0f) {
-            // A constant tensor maps to q=0 and is represented by scale/zp.
-            // Keep scale=1 for small magnitudes to avoid inverse overflow.
-            const float magnitude = std::fabs(minimum);
-            scale = magnitude <= 1.0f ? 1.0f : 127.0f / magnitude;
-            zero_point = -minimum * scale;
+            GAI_CHECK(std::isfinite(inverse_step) && inverse_step > 0.0 &&
+                      inverse_step <= static_cast<double>(std::numeric_limits<float>::max()),
+                      "INT8 asymmetric range is too small for FP32 scale metadata");
+            scale = static_cast<float>(inverse_step);
         }
+        GAI_CHECK(std::isfinite(scale) && scale > 0.0f,
+                  "INT8 asymmetric quantization produced an invalid scale");
         result.scales.f32()[0] = scale;
-        result.zero_points.f32()[0] = zero_point;
+        result.zero_points.f32()[0] = minimum_anchor;
 
         int8_t* dst = result.data.ptr<int8_t>();
         for (i64 i = 0; i < n; ++i) {
-            const float q = src[i] * scale + zero_point;
-            const float rounded = config.stochastic_rounding ? stochastic_round(q) : std::round(q);
+            const double normalized =
+                (static_cast<double>(src[i]) - static_cast<double>(minimum_anchor)) *
+                static_cast<double>(scale) - 128.0;
+            const float q = static_cast<float>(normalized);
+            const float rounded = config.stochastic_rounding
+                ? stochastic_round(q) : std::round(q);
             dst[i] = static_cast<int8_t>(std::clamp(static_cast<int>(rounded), -128, 127));
         }
     } else {
@@ -306,11 +302,15 @@ Tensor dequantize(const QuantizedTensor& src) {
                   "dequantize: invalid asymmetric INT8 metadata");
         const int8_t* q = data.ptr<int8_t>();
         const float scale = scales.f32()[0];
-        const float zp = zero_points.f32()[0];
-        GAI_CHECK(std::isfinite(scale) && scale > 0.0f && std::isfinite(zp),
-                  "dequantize: invalid asymmetric INT8 scale/zero point");
-        for (i64 i = 0; i < n; ++i)
-            dst[i] = (static_cast<float>(q[i]) - zp) / scale;
+        const float minimum_anchor = zero_points.f32()[0];
+        GAI_CHECK(std::isfinite(scale) && scale > 0.0f &&
+                  std::isfinite(minimum_anchor),
+                  "dequantize: invalid asymmetric INT8 scale/minimum anchor");
+        for (i64 i = 0; i < n; ++i) {
+            const double value = static_cast<double>(minimum_anchor) +
+                (static_cast<double>(q[i]) + 128.0) / static_cast<double>(scale);
+            dst[i] = static_cast<float>(value);
+        }
     } else {
         GAI_FAIL("dequantize: unsupported quantization mode");
     }
@@ -322,6 +322,8 @@ QuantizedTensor quantize_with_scales(const Tensor& src_fp32, const Tensor& scale
                                      const QuantConfig& config) {
     validate_source(src_fp32);
     validate_config(config);
+    GAI_CHECK(config.mode != QuantMode::INT8_ASYMMETRIC,
+              "quantize_with_scales: asymmetric INT8 requires minimum-anchor metadata; use quantize()");
     GAI_CHECK(scales.defined() && scales.dtype() == DType::F32,
               "quantize_with_scales: scales must be a defined FP32 tensor");
     GAI_CHECK(config.mode != QuantMode::INT8_ASYMMETRIC,
@@ -374,6 +376,8 @@ void update_quantization_scales(const Tensor& src_fp32, Tensor& scales,
                                 const QuantConfig& config) {
     validate_source(src_fp32);
     validate_config(config);
+    GAI_CHECK(config.mode != QuantMode::INT8_ASYMMETRIC,
+              "update_quantization_scales: asymmetric INT8 also requires a minimum anchor; use quantize()");
     GAI_CHECK(scales.defined() && scales.dtype() == DType::F32,
               "update_quantization_scales: scales must be a defined FP32 tensor");
     Tensor host = host_copy(src_fp32);

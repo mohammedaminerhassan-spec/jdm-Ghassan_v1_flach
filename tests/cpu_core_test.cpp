@@ -168,7 +168,10 @@ int main() {
         for (i64 i = 0; i < input.numel(); ++i) {
             const float expected = input.f32()[i];
             const float actual = restored.f32()[i];
-            const float tolerance = 2e-5f * std::max(1.0f, std::fabs(expected));
+            const auto bounds = std::minmax_element(values.begin(), values.end());
+            const float range = *bounds.second - *bounds.first;
+            const float tolerance = range > 0.0f
+                ? (range * (0.51f / 255.0f) + 1e-6f) : 1e-5f;
             require(std::isfinite(actual) && std::fabs(actual - expected) <= tolerance,
                     message);
         }
@@ -181,6 +184,12 @@ int main() {
                                 "INT8 asymmetric positive constant failed");
     check_asymmetric_round_trip({-1000.0f, -1000.0f, -1000.0f},
                                 "INT8 asymmetric negative constant failed");
+    check_asymmetric_round_trip({1000000.0f, 1000000.125f, 1000000.25f,
+                                 1000000.375f, 1000000.5f},
+                                "INT8 asymmetric large positive anchor lost precision");
+    check_asymmetric_round_trip({-1000000.5f, -1000000.375f, -1000000.25f,
+                                 -1000000.125f, -1000000.0f},
+                                "INT8 asymmetric large negative anchor lost precision");
     check_asymmetric_round_trip({0.0f, 0.0f, 0.0f},
                                 "INT8 asymmetric zero constant failed");
 
