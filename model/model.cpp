@@ -1211,6 +1211,9 @@ void Model::set_tensor_parallel(int tp_rank, int tp_size) {
 }
 
 void Model::set_pipeline_parallel(int pp_rank, int pp_size) {
+    GAI_CHECK(pp_size == 1,
+              "Pipeline Parallel execution is not implemented; set PIPELINE_PARALLEL_SIZE=1");
+    GAI_CHECK(pp_rank == 0, "single-stage pipeline requires pp_rank=0");
     pp_rank_ = pp_rank;
     pp_size_ = pp_size;
     log_info(strfmt("[model] Pipeline Parallel: rank=%d/%d", pp_rank, pp_size));

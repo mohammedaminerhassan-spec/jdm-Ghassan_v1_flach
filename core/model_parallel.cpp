@@ -6,6 +6,19 @@
 #ifdef GAI_NCCL
 #include <nccl.h>
 #include <cuda_runtime.h>
+#define MP_NCCL_CHECK(expr) do { \
+    ncclResult_t _r = (expr); \
+    if (_r != ncclSuccess) GAI_FAIL(std::string("NCCL ") + #expr + ": " + ncclGetErrorString(_r)); \
+} while (0)
+#define MP_CUDA_CHECK(expr) do { \
+    cudaError_t _e = (expr); \
+    if (_e != cudaSuccess) GAI_FAIL(std::string("CUDA ") + #expr + ": " + cudaGetErrorString(_e)); \
+} while (0)
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 #endif
 
 #include <algorithm>
@@ -32,18 +45,7 @@ ModelParallelContext::~ModelParallelContext() {
 
 #ifdef GAI_NCCL
 
-[[maybe_unused]] static ncclComm_t nccl_comm_init_rank(int nranks, ncclUniqueId comm_id, int rank) {
-    ncclComm_t comm;
-    ncclCommInitRank(&comm, nranks, comm_id, rank);
-    return comm;
-}
 
-[[maybe_unused]] static ncclUniqueId nccl_get_unique_id(int root_rank) {
-    ncclUniqueId id;
-    // In practice, use MPI_Bcast or NCCL's built-in bootstrap
-    // For now, only root generates the ID; others must receive it via broadcast
-    return id;
-}
 
 #endif
 
@@ -68,6 +70,14 @@ bool ModelParallelContext::init(const ModelParallelConfig& cfg) {
     const int tp_size = cfg.tensor_parallel_size;
     const int pp_size = cfg.pipeline_parallel_size;
     const int dp_size = cfg.data_parallel_size;
+    GAI_CHECK(tp_size >= 1 && pp_size >= 1 && dp_size >= 1,
+              "model parallel sizes must all be positive");
+    GAI_CHECK(global_rank >= 0 && global_rank < world_size,
+              strfmt("RANK=%d is outside WORLD_SIZE=%d", global_rank, world_size));
+    GAI_CHECK(tp_size == 1,
+              "Tensor Parallel is not implemented end-to-end; use TENSOR_PARALLEL_SIZE=1");
+    GAI_CHECK(pp_size == 1,
+              "Pipeline Parallel layer partitioning is not implemented; use PIPELINE_PARALLEL_SIZE=1");
     
     group_.tp_size = tp_size;
     group_.pp_size = pp_size;
@@ -86,9 +96,11 @@ bool ModelParallelContext::init(const ModelParallelConfig& cfg) {
     
 #ifdef GAI_NCCL
     // Set device
-    cudaSetDevice(local_rank);
-    
+    GAI_CHECK(local_rank >= 0, "LOCAL_RANK must be non-negative");
+    MP_CUDA_CHECK(cudaSetDevice(local_rank));
     create_communicators();
+#elif defined(GAI_MPI)
+    GAI_FAIL("ModelParallelContext multi-process communicators require NCCL; use the dedicated MPI DDP path instead");
 #endif
     
     initialized_ = true;
@@ -114,36 +126,56 @@ void ModelParallelContext::create_communicators() {
     const int world_size = group_.world_size;
     const int global_rank = group_.global_rank;
     
-    // Generate unique IDs for each communicator type
-    ncclUniqueId tp_id, pp_id, dp_id, world_id;
-    ncclGetUniqueId(&tp_id);
-    ncclGetUniqueId(&pp_id);
-    ncclGetUniqueId(&dp_id);
-    ncclGetUniqueId(&world_id);
-    
-    // Broadcast IDs to all ranks (using MPI or shared file)
-    // Use fixed path from environment or default
-    std::string id_file = std::getenv("GAI_NCCL_ID_FILE")
-        ? std::string(std::getenv("GAI_NCCL_ID_FILE"))
-        : ("/tmp/nccl_ids_" + std::to_string(group_.world_size) + "_" + std::to_string(group_.tp_size) + "_" + std::to_string(group_.pp_size));
+    // This context has its own four communicators. Use a distinct rendezvous
+    // file from DistributedContext, whose GAI_NCCL_ID_FILE contains only one ID.
+    ncclUniqueId ids[4]{};
+    const char* env_file = std::getenv("GAI_NCCL_ID_FILE");
+    std::string id_file = env_file && *env_file
+        ? std::string(env_file) + ".model_parallel"
+        : ("/tmp/ghassan_mp_nccl_" + std::to_string(group_.world_size) + "_" +
+           std::to_string(group_.tp_size) + "_" + std::to_string(group_.pp_size) + "_" +
+           std::to_string(group_.dp_size) + "_" +
+           (std::getenv("MASTER_PORT") ? std::getenv("MASTER_PORT") : "29500"));
+
     if (global_rank == 0) {
-        FILE* f = fopen(id_file.c_str(), "wb");
-        size_t w = fwrite(&tp_id, sizeof(tp_id), 1, f); (void)w;
-        w = fwrite(&pp_id, sizeof(pp_id), 1, f); (void)w;
-        w = fwrite(&dp_id, sizeof(dp_id), 1, f); (void)w;
-        w = fwrite(&world_id, sizeof(world_id), 1, f); (void)w;
-        fclose(f);
+        for (auto& id : ids) MP_NCCL_CHECK(ncclGetUniqueId(&id));
+        const std::string tmp_file = id_file + ".tmp";
+        std::error_code ec;
+        std::filesystem::remove(id_file, ec);
+        ec.clear();
+        std::filesystem::remove(tmp_file, ec);
+        {
+            std::ofstream f(tmp_file, std::ios::binary | std::ios::trunc);
+            GAI_CHECK(f.good(), "NCCL: cannot create model-parallel ID file " + tmp_file);
+            f.write(reinterpret_cast<const char*>(ids), sizeof(ids));
+            f.flush();
+            GAI_CHECK(f.good(), "NCCL: failed writing model-parallel ID file " + tmp_file);
+        }
+        std::filesystem::rename(tmp_file, id_file, ec);
+        GAI_CHECK(!ec, "NCCL: cannot atomically publish model-parallel IDs: " + ec.message());
+    } else {
+        bool ready = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::error_code ec;
+            if (std::filesystem::exists(id_file, ec) && !ec &&
+                std::filesystem::file_size(id_file, ec) == sizeof(ids) && !ec) {
+                ready = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        GAI_CHECK(ready, "NCCL: timed out waiting for model-parallel ID file " + id_file);
+        std::ifstream f(id_file, std::ios::binary);
+        GAI_CHECK(f.good(), "NCCL: cannot read model-parallel ID file " + id_file);
+        f.read(reinterpret_cast<char*>(ids), sizeof(ids));
+        GAI_CHECK(f.gcount() == static_cast<std::streamsize>(sizeof(ids)),
+                  "NCCL: truncated model-parallel ID file " + id_file);
     }
-    // Wait for file (simplified - use proper barrier in production)
-    sleep(1);
-    if (global_rank != 0) {
-        FILE* f = fopen(id_file.c_str(), "rb");
-        size_t r = fread(&tp_id, sizeof(tp_id), 1, f); (void)r;
-        r = fread(&pp_id, sizeof(pp_id), 1, f); (void)r;
-        r = fread(&dp_id, sizeof(dp_id), 1, f); (void)r;
-        r = fread(&world_id, sizeof(world_id), 1, f); (void)r;
-        fclose(f);
-    }
+    ncclUniqueId& tp_id = ids[0];
+    ncclUniqueId& pp_id = ids[1];
+    ncclUniqueId& dp_id = ids[2];
+    ncclUniqueId& world_id = ids[3];
     
     // Tensor Parallel communicators: one per (dp, pp) group
     {
@@ -158,11 +190,11 @@ void ModelParallelContext::create_communicators() {
     
     // Pipeline Parallel communicators: one per (dp, tp) group
     {
-        int pp_group_id = group_.dp_rank * tp_size + group_.tp_rank;
         std::vector<int> pp_ranks;
         pp_ranks.reserve(pp_size);
         for (int p = 0; p < pp_size; ++p) {
-            pp_ranks.push_back((pp_group_id + p * tp_size * dp_size) % world_size);
+            pp_ranks.push_back((group_.dp_rank * pp_size + p) * tp_size +
+                               group_.tp_rank);
         }
         group_.pp_comm = create_group_comm(pp_ranks, pp_id, global_rank);
     }
@@ -194,8 +226,8 @@ ncclComm_t ModelParallelContext::create_group_comm(const std::vector<int>& ranks
     }
     GAI_CHECK(my_group_rank >= 0, "Rank not found in communicator group");
     
-    ncclComm_t comm;
-    ncclCommInitRank(&comm, static_cast<int>(ranks.size()), uid, my_group_rank);
+    ncclComm_t comm = nullptr;
+    MP_NCCL_CHECK(ncclCommInitRank(&comm, static_cast<int>(ranks.size()), uid, my_group_rank));
     return comm;
 }
 
@@ -247,7 +279,7 @@ void ModelParallelContext::linear_row(const float* x, const float* w, float* y,
 void ModelParallelContext::tp_all_reduce_sum(float* buffer, size_t numel) {
 #ifdef GAI_NCCL
     if (group_.tp_size <= 1) return;
-    ncclAllReduce(buffer, buffer, numel, ncclFloat, ncclSum, group_.tp_comm, 0);
+    MP_NCCL_CHECK(ncclAllReduce(buffer, buffer, numel, ncclFloat, ncclSum, group_.tp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)buffer; (void)numel;
@@ -258,7 +290,7 @@ void ModelParallelContext::tp_all_reduce_sum(void* buffer, size_t numel, int dty
 #ifdef GAI_NCCL
     if (group_.tp_size <= 1) return;
     ncclDataType_t dt = (dtype_size == 2) ? ncclFloat16 : ncclFloat32;
-    ncclAllReduce(buffer, buffer, numel, dt, ncclSum, group_.tp_comm, 0);
+    MP_NCCL_CHECK(ncclAllReduce(buffer, buffer, numel, dt, ncclSum, group_.tp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)buffer; (void)numel; (void)dtype_size;
@@ -271,7 +303,7 @@ void ModelParallelContext::tp_all_gather(const float* input, float* output, size
         cudaMemcpy(output, input, numel_per_rank * sizeof(float), cudaMemcpyDeviceToDevice);
         return;
     }
-    ncclAllGather(input, output, numel_per_rank, ncclFloat, group_.tp_comm, 0);
+    MP_NCCL_CHECK(ncclAllGather(input, output, numel_per_rank, ncclFloat, group_.tp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)input; (void)output; (void)numel_per_rank;
@@ -284,7 +316,7 @@ void ModelParallelContext::tp_reduce_scatter(const float* input, float* output, 
         cudaMemcpy(output, input, numel_per_rank * sizeof(float), cudaMemcpyDeviceToDevice);
         return;
     }
-    ncclReduceScatter(input, output, numel_per_rank, ncclFloat, ncclSum, group_.tp_comm, 0);
+    MP_NCCL_CHECK(ncclReduceScatter(input, output, numel_per_rank, ncclFloat, ncclSum, group_.tp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)input; (void)output; (void)numel_per_rank;
@@ -296,8 +328,8 @@ void ModelParallelContext::tp_reduce_scatter(const float* input, float* output, 
 void ModelParallelContext::pp_send_next(const void* data, size_t numel, int dtype_size) {
 #ifdef GAI_NCCL
     if (group_.pp_size <= 1 || group_.pp_rank == group_.pp_size - 1) return;
-    int dst = group_.global_rank + group_.tp_size;
-    ncclSend(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, dst, group_.pp_comm, 0);
+    int dst = group_.pp_rank + 1;
+    MP_NCCL_CHECK(ncclSend(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, dst, group_.pp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)data; (void)numel; (void)dtype_size;
@@ -307,8 +339,8 @@ void ModelParallelContext::pp_send_next(const void* data, size_t numel, int dtyp
 void ModelParallelContext::pp_recv_prev(void* data, size_t numel, int dtype_size) {
 #ifdef GAI_NCCL
     if (group_.pp_size <= 1 || group_.pp_rank == 0) return;
-    int src = group_.global_rank - group_.tp_size;
-    ncclRecv(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, src, group_.pp_comm, 0);
+    int src = group_.pp_rank - 1;
+    MP_NCCL_CHECK(ncclRecv(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, src, group_.pp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)data; (void)numel; (void)dtype_size;
@@ -318,8 +350,8 @@ void ModelParallelContext::pp_recv_prev(void* data, size_t numel, int dtype_size
 void ModelParallelContext::pp_send_prev(const void* data, size_t numel, int dtype_size) {
 #ifdef GAI_NCCL
     if (group_.pp_size <= 1 || group_.pp_rank == 0) return;
-    int dst = group_.global_rank - group_.tp_size;
-    ncclSend(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, dst, group_.pp_comm, 0);
+    int dst = group_.pp_rank - 1;
+    MP_NCCL_CHECK(ncclSend(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, dst, group_.pp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)data; (void)numel; (void)dtype_size;
@@ -329,8 +361,8 @@ void ModelParallelContext::pp_send_prev(const void* data, size_t numel, int dtyp
 void ModelParallelContext::pp_recv_next(void* data, size_t numel, int dtype_size) {
 #ifdef GAI_NCCL
     if (group_.pp_size <= 1 || group_.pp_rank == group_.pp_size - 1) return;
-    int src = group_.global_rank + group_.tp_size;
-    ncclRecv(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, src, group_.pp_comm, 0);
+    int src = group_.pp_rank + 1;
+    MP_NCCL_CHECK(ncclRecv(data, numel, (dtype_size == 2) ? ncclFloat16 : ncclFloat32, src, group_.pp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)data; (void)numel; (void)dtype_size;
@@ -342,7 +374,7 @@ void ModelParallelContext::pp_recv_next(void* data, size_t numel, int dtype_size
 void ModelParallelContext::dp_all_reduce_grads(float* buffer, size_t numel) {
 #ifdef GAI_NCCL
     if (group_.dp_size <= 1) return;
-    ncclAllReduce(buffer, buffer, numel, ncclFloat, ncclSum, group_.dp_comm, 0);
+    MP_NCCL_CHECK(ncclAllReduce(buffer, buffer, numel, ncclFloat, ncclSum, group_.dp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)buffer; (void)numel;
@@ -353,7 +385,7 @@ void ModelParallelContext::dp_broadcast_params(void* buffer, size_t numel, int d
 #ifdef GAI_NCCL
     if (group_.dp_size <= 1) return;
     ncclDataType_t dt = (dtype_size == 2) ? ncclFloat16 : ncclFloat32;
-    ncclBroadcast(buffer, buffer, numel, dt, 0, group_.dp_comm, 0);
+    MP_NCCL_CHECK(ncclBroadcast(buffer, buffer, numel, dt, 0, group_.dp_comm, 0));
     cudaStreamSynchronize(0);
 #else
     (void)buffer; (void)numel; (void)dtype_size;
@@ -365,8 +397,8 @@ void ModelParallelContext::synchronize_all() {
     if (group_.world_comm) {
         // Dummy all-reduce for barrier
         static int dummy = 0;
-        ncclAllReduce(&dummy, &dummy, 1, ncclInt, ncclSum, group_.world_comm, 0);
-        cudaStreamSynchronize(0);
+        MP_NCCL_CHECK(ncclAllReduce(&dummy, &dummy, 1, ncclInt, ncclSum, group_.world_comm, 0));
+        MP_CUDA_CHECK(cudaStreamSynchronize(0));
     }
 #endif
 }
