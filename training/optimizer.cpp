@@ -378,9 +378,10 @@ void Muon::orthogonalize(const float* G, float* O, int rows, int cols, const Ten
             ops::gemm(dev, false, false, rows, cols, rows, 1.0f, A, rows, O, cols, 0.0f, T, cols, true);
         }
  
-        ops::scale_inplace(dev, O, kNSa, rc);
-        ops::scale_inplace(dev, T, kNSb, rc);
-        ops::add_inplace(dev, O, T, rc);
+        // Fuse the Newton-Schulz affine update into one memory pass/kernel.
+        // The FP32 GEMMs above remain force_fp32 until Tensor Core parity is
+        // demonstrated on actual T4 hardware.
+        ops::muon_ns_update(dev, O, T, kNSa, kNSb, rc);
         ++iters_done;
     }
     note();
