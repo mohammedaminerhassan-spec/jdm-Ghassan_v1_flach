@@ -400,11 +400,11 @@ DistributedContext::Config distributed_config_from_env(int default_world_size) {
     auto parse_int = [](const char* name, int fallback, int minimum, int maximum) -> int {
         const char* raw = std::getenv(name);
         if (!raw) return fallback;
-        GAI_CHECK(*raw != '\\0', std::string("[dist] ") + name + " must not be empty");
+        GAI_CHECK(*raw != 0, std::string("[dist] ") + name + " must not be empty");
         errno = 0;
         char* end = nullptr;
         const long value = std::strtol(raw, &end, 10);
-        GAI_CHECK(errno == 0 && end != raw && *end == '\\0' &&
+        GAI_CHECK(errno == 0 && end != raw && *end == 0 &&
                   value >= minimum && value <= maximum,
                   std::string("[dist] invalid ") + name + "='" + raw + "'");
         return static_cast<int>(value);
