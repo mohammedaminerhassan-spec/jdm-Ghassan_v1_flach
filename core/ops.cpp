@@ -893,16 +893,19 @@ void attention_forward_kv_ex(Device dev, const float* q, const void* k, const vo
 
 void attention_backward_ex(Device dev,
                            const float* q, const float* k, const float* v,
-                           float* probs, const float* dout,
+                           const float* attn_out, const float* dout,
                            float* dq, float* dk, float* dv,
-                           int B, int T, int H, int KV, int hd, float scale, int window) {
+                           int B, int T, int H, int KV, int hd, float scale, int window,
+                           const i32* segment_ids) {
 #ifdef GAI_CUDA
     if (dev == Device::CUDA) {
-        cuda_ops::attention_backward_ex(q, k, v, probs, dout, dq, dk, dv, B, T, H, KV, hd, scale, window);
+        cuda_ops::attention_backward_ex(q, k, v, attn_out, dout, dq, dk, dv,
+                                         B, T, H, KV, hd, scale, window, segment_ids);
         return;
     }
 #endif
-    cpu::attention_backward_ex(q, k, v, probs, dout, dq, dk, dv, B, T, H, KV, hd, scale, window);
+    cpu::attention_backward_ex(q, k, v, attn_out, dout, dq, dk, dv,
+                               B, T, H, KV, hd, scale, window, segment_ids);
 }
 
 void moe_forward(Device dev,
