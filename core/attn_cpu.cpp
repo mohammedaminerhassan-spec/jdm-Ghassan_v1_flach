@@ -275,7 +275,7 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
 }
 
 void attention_backward_ex(const float* q, const float* k, const float* v,
-                           const float* probs, const float* dout,
+                           float* probs, const float* dout,
                            float* dq, float* dk, float* dv,
                            int B, int T, int H, int KV, int hd, float scale, int window) {
     if (B <= 0 || T <= 0) return;
@@ -308,7 +308,7 @@ void attention_backward_ex(const float* q, const float* k, const float* v,
                 int h = kvh * group + hg;
                 for (int t = 0; t < T; ++t) {
                     int j0 = (window > 0) ? (t - window + 1 > 0 ? t - window + 1 : 0) : 0;
-                    const float* pr = probs + ((static_cast<size_t>(b) * H + h) * T + t) * T;
+                    float* pr = probs + ((static_cast<size_t>(b) * H + h) * T + t) * T;
                     const float* go = dout + static_cast<size_t>(b) * qs + (static_cast<size_t>(t) * H + h) * hd;
                     const float* qh = q + static_cast<size_t>(b) * qs + (static_cast<size_t>(t) * H + h) * hd;
                     float* dqh = dq + static_cast<size_t>(b) * qs + (static_cast<size_t>(t) * H + h) * hd;
@@ -323,7 +323,9 @@ void attention_backward_ex(const float* q, const float* k, const float* v,
                         axpy_f32(dvh, go, pr[j], hd);
                     }
                     for (int j = j0; j <= t; ++j) {
-                        float ds = pr[j] * (dsv[static_cast<size_t>(j - j0)] - dot_pg) * scale;
+                        const float ds = pr[j] *
+                            (dsv[static_cast<size_t>(j - j0)] - dot_pg) * scale;
+                        pr[j] = ds;
                         if (ds == 0.0f) continue;
                         const float* kh = k + static_cast<size_t>(b) * kvs + (static_cast<size_t>(j) * KV + kvh) * hd;
                         float* dkh = dk + static_cast<size_t>(b) * kvs + (static_cast<size_t>(j) * KV + kvh) * hd;
