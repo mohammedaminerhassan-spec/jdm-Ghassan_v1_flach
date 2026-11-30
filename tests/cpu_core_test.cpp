@@ -1,4 +1,5 @@
 #include "core/tensor.h"
+#include "core/ops.h"
 #include "format/gguf_codec.h"
 #include "quantization/quantize.h"
 #include "quantization/quant_train.h"
@@ -32,6 +33,45 @@ double rmse(const float* a, const float* b, gai::i64 n) {
 
 int main() {
     using namespace gai;
+
+    // Multi-tensor AdamW must match the established scalar update exactly on CPU.
+    float mw1[7] = {0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f, 0.7f};
+    float mg1[7] = {0.2f, 0.1f, -0.3f, 0.4f, -0.5f, 0.6f, -0.7f};
+    float mm1[7] = {}, mv1[7] = {};
+    float mw2[5] = {-0.9f, 0.8f, -0.7f, 0.6f, -0.5f};
+    float mg2[5] = {0.05f, -0.04f, 0.03f, -0.02f, 0.01f};
+    float mm2[5] = {}, mv2[5] = {};
+    float rw1[7], rg1[7], rm1[7] = {}, rv1[7] = {};
+    float rw2[5], rg2[5], rm2[5] = {}, rv2[5] = {};
+    std::copy(std::begin(mw1), std::end(mw1), std::begin(rw1));
+    std::copy(std::begin(mg1), std::end(mg1), std::begin(rg1));
+    std::copy(std::begin(mw2), std::end(mw2), std::begin(rw2));
+    std::copy(std::begin(mg2), std::end(mg2), std::begin(rg2));
+    std::vector<ops::AdamWParamView> adamw_views{
+        {mw1, mg1, mm1, mv1, 7, 0.0f},
+        {mw2, mg2, mm2, mv2, 5, 0.025f}
+    };
+    ops::adamw_step_multi(Device::CPU, adamw_views,
+                          2.5e-4f, 0.9f, 0.95f, 1e-8f,
+                          0.1f, 0.05f, 0.75f);
+    ops::adamw_step(Device::CPU, rw1, rg1, rm1, rv1, 7,
+                    2.5e-4f, 0.9f, 0.95f, 1e-8f, 0.0f,
+                    0.1f, 0.05f, 0.75f);
+    ops::adamw_step(Device::CPU, rw2, rg2, rm2, rv2, 5,
+                    2.5e-4f, 0.9f, 0.95f, 1e-8f, 0.025f,
+                    0.1f, 0.05f, 0.75f);
+    for (int i = 0; i < 7; ++i) {
+        require(std::fabs(mw1[i] - rw1[i]) < 1e-7f &&
+                std::fabs(mm1[i] - rm1[i]) < 1e-7f &&
+                std::fabs(mv1[i] - rv1[i]) < 1e-7f,
+                "multi-tensor AdamW disagrees with scalar update for tensor 1");
+    }
+    for (int i = 0; i < 5; ++i) {
+        require(std::fabs(mw2[i] - rw2[i]) < 1e-7f &&
+                std::fabs(mm2[i] - rm2[i]) < 1e-7f &&
+                std::fabs(mv2[i] - rv2[i]) < 1e-7f,
+                "multi-tensor AdamW disagrees with scalar update for tensor 2");
+    }
 
     Tensor source({96}, DType::F32, Device::CPU);
     require(source.defined(), "could not allocate source tensor");
