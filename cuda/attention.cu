@@ -439,36 +439,53 @@ __global__ void k_attn_flash_tiled(const float* __restrict__ q,
     }
 }
 
-__global__ void k_attn_ds(float* __restrict__ dP, const float* __restrict__ P,
-                          int T, int H, float scale) {
+// dV is computed before this kernel runs. Recompute dP row-wise and
+// overwrite P with dS, removing the second [B,H,T,T] FP32 workspace.
+__global__ void k_attn_ds_inplace(float* __restrict__ probabilities,
+                                  const float* __restrict__ v,
+                                  const float* __restrict__ dout,
+                                  int T, int H, int KV, int hd, float scale) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int b = blockIdx.z;
     if (t >= T) return;
-    float* drow = dP + ((size_t(b) * H + h) * T + t) * T;
-    const float* prow = P + ((size_t(b) * H + h) * T + t) * T;
-    const int lane = threadIdx.x;
-    const int nw = blockDim.x / WARP_A;
-    const int wid = lane / WARP_A;
-    const int wl = lane % WARP_A;
-    __shared__ float sm[32];
-    float dot = 0.0f;
-    for (int j = lane; j < T; j += blockDim.x) dot += prow[j] * drow[j];
-    float wdot = dot;
-    #pragma unroll
-    for (int o = WARP_A / 2; o > 0; o >>= 1)
-        wdot += __shfl_xor_sync(0xffffffffu, wdot, o);
-    if (wl == 0) sm[wid] = wdot;
-    __syncthreads();
-    if (lane == 0) {
-        float d = sm[0];
-        for (int i = 1; i < nw; ++i) d += sm[i];
-        sm[31] = d;
+
+    const int group = H / KV;
+    const int kvh = h / group;
+    float* row = probabilities + ((static_cast<size_t>(b) * H + h) * T + t) * T;
+    const float* go = dout + ((static_cast<size_t>(b) * T + t) * H + h) * hd;
+    __shared__ float reduce[256];
+
+    float local_dot = 0.0f;
+    for (int j = threadIdx.x; j < T; j += blockDim.x) {
+        const float p = row[j];
+        if (p == 0.0f) continue;
+        const float* vj = v + ((static_cast<size_t>(b) * T + j) * KV + kvh) * hd;
+        float dp = 0.0f;
+        for (int d = 0; d < hd; ++d) dp = fmaf(go[d], vj[d], dp);
+        local_dot = fmaf(p, dp, local_dot);
     }
+
+    reduce[threadIdx.x] = local_dot;
     __syncthreads();
-    dot = sm[31];
-    for (int j = lane; j < T; j += blockDim.x)
-        drow[j] = prow[j] * (drow[j] - dot) * scale;
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            reduce[threadIdx.x] += reduce[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float row_dot = reduce[0];
+
+    for (int j = threadIdx.x; j < T; j += blockDim.x) {
+        const float p = row[j];
+        if (p == 0.0f) {
+            row[j] = 0.0f;
+            continue;
+        }
+        const float* vj = v + ((static_cast<size_t>(b) * T + j) * KV + kvh) * hd;
+        float dp = 0.0f;
+        for (int d = 0; d < hd; ++d) dp = fmaf(go[d], vj[d], dp);
+        row[j] = p * (dp - row_dot) * scale;
+    }
 }
 
 __global__ void k_attn_group_reduce(const float* __restrict__ big, float* __restrict__ small,
@@ -647,11 +664,9 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
     }
 }
 void attention_backward_ex(const float* q, const float* k, const float* v,
-                           const float* probs, const float* dout,
+                           float* probs, const float* dout,
                            float* dq, float* dk, float* dv,
                            int B, int T, int H, int KV, int hd, float scale, int window) {
-
-    (void)window;
     if (B <= 0 || T <= 0) return;
     GAI_CHECK(H > 0 && KV > 0 && hd > 0 && H <= 65535 && B <= 65535,
               "cuda attention_bwd_ex: invalid geometry or grid dimensions out of range");
@@ -659,37 +674,47 @@ void attention_backward_ex(const float* q, const float* k, const float* v,
     GAI_CHECK(H % KV == 0, "cuda attention_bwd_ex: H must be a multiple of KV");
     GAI_CHECK(static_cast<size_t>(B) * H <= static_cast<size_t>(INT_MAX),
               "cuda attention_bwd_ex: B*H exceeds INT_MAX");
-    GAI_CHECK(probs != nullptr, "cuda attention_bwd_ex requires cached probs");
+    GAI_CHECK(probs != nullptr, "cuda attention_bwd_ex requires mutable probability scratch");
+    (void)window; // causal/window/segment masks are already encoded as zeros in P.
+
     const int group = H / KV;
     const int BH = B * H;
-    attn_pool_ensure(0, (size_t)2 * BH * T * hd, (size_t)BH * T * T);
-    float* dS = g_attn_dsb;
+    // P is converted in-place to dS after dV has consumed the probabilities.
+    // No second [B,H,T,T] FP32 gradient matrix is allocated.
+    attn_pool_ensure(0, static_cast<size_t>(2) * BH * T * hd, 0);
     float* dE = g_attn_exp;
+
+    // dV = P^T @ dO; execute before P is overwritten by dS.
     {
-        thread_local std::vector<const float*> Ad, Bd;
-        thread_local std::vector<float*> Cd;
-        Ad.resize(static_cast<size_t>(BH));
-        Bd.resize(static_cast<size_t>(BH));
-        Cd.resize(static_cast<size_t>(BH));
+        thread_local std::vector<const float*> Ap, Bp;
+        thread_local std::vector<float*> Cv;
+        Ap.resize(static_cast<size_t>(BH));
+        Bp.resize(static_cast<size_t>(BH));
+        Cv.resize(static_cast<size_t>(BH));
         for (int b = 0; b < B; ++b) {
             for (int h = 0; h < H; ++h) {
                 const int i = b * H + h;
-                const int kvh = h / group;
-                Ad[i] = dout + ((size_t)b * T * H + h) * hd;
-                Bd[i] = v + ((size_t)b * T * KV + kvh) * hd;
-                Cd[i] = dS + (size_t)i * T * T;
+                Ap[i] = probs + static_cast<size_t>(i) * T * T;
+                Bp[i] = dout + ((static_cast<size_t>(b) * T * H + h) * hd);
+                Cv[i] = dE + static_cast<size_t>(BH) * T * hd +
+                        static_cast<size_t>(i) * T * hd;
             }
         }
-        attn_sbgemm(false, true, T, T, hd, 1.0f,
-                    Ad.data(), H * hd, dout, (size_t)B * T * H * hd,
-                    Bd.data(), KV * hd, v, (size_t)B * T * KV * hd,
-                    0.0f, Cd.data(), T, BH);
+        attn_sbgemm(true, false, T, hd, T, 1.0f,
+                    Ap.data(), T, probs, static_cast<size_t>(BH) * T * T,
+                    Bp.data(), H * hd, dout, static_cast<size_t>(B) * T * H * hd,
+                    0.0f, Cv.data(), hd, BH,
+                    true);
     }
+
+    // dS = P * (dO·V - sum(P*(dO·V))) * scale, overwriting P.
     {
         dim3 grid(T, H, B);
-        k_attn_ds<<<grid, 256>>>(dS, probs, T, H, scale);
+        k_attn_ds_inplace<<<grid, 256>>>(probs, v, dout, T, H, KV, hd, scale);
         CU_CHECK2(cudaGetLastError());
     }
+
+    // dQ = dS @ K.
     {
         thread_local std::vector<const float*> As, Bs;
         thread_local std::vector<float*> Cq;
@@ -700,51 +725,45 @@ void attention_backward_ex(const float* q, const float* k, const float* v,
             for (int h = 0; h < H; ++h) {
                 const int i = b * H + h;
                 const int kvh = h / group;
-                As[i] = dS + (size_t)i * T * T;
-                Bs[i] = k + ((size_t)b * T * KV + kvh) * hd;
-                Cq[i] = dq + ((size_t)b * T * H + h) * hd;
+                As[i] = probs + static_cast<size_t>(i) * T * T;
+                Bs[i] = k + ((static_cast<size_t>(b) * T * KV + kvh) * hd);
+                Cq[i] = dq + ((static_cast<size_t>(b) * T * H + h) * hd);
             }
         }
         attn_sbgemm(false, false, T, hd, T, 1.0f,
-                    As.data(), T, dS, (size_t)BH * T * T,
-                    Bs.data(), KV * hd, k, (size_t)B * T * KV * hd,
+                    As.data(), T, probs, static_cast<size_t>(BH) * T * T,
+                    Bs.data(), KV * hd, k, static_cast<size_t>(B) * T * KV * hd,
                     0.0f, Cq.data(), H * hd, BH,
                     true);
     }
+
+    // dK = dS^T @ Q, then reduce partial contributions across query heads.
     {
-        thread_local std::vector<const float*> Ak, Bk, Av, Bv;
-        thread_local std::vector<float*> Ck, Cv;
-        Ak.resize(static_cast<size_t>(BH));
-        Bk.resize(static_cast<size_t>(BH));
-        Av.resize(static_cast<size_t>(BH));
-        Bv.resize(static_cast<size_t>(BH));
+        thread_local std::vector<const float*> As, Bs;
+        thread_local std::vector<float*> Ck;
+        As.resize(static_cast<size_t>(BH));
+        Bs.resize(static_cast<size_t>(BH));
         Ck.resize(static_cast<size_t>(BH));
-        Cv.resize(static_cast<size_t>(BH));
         for (int b = 0; b < B; ++b) {
             for (int h = 0; h < H; ++h) {
                 const int i = b * H + h;
-                Ak[i] = dS + (size_t)i * T * T;
-                Bk[i] = q + ((size_t)b * T * H + h) * hd;
-                Ck[i] = dE + (size_t)i * T * hd;
-                Av[i] = probs + (size_t)i * T * T;
-                Bv[i] = dout + ((size_t)b * T * H + h) * hd;
-                Cv[i] = dE + (size_t)BH * T * hd + (size_t)i * T * hd;
+                As[i] = probs + static_cast<size_t>(i) * T * T;
+                Bs[i] = q + ((static_cast<size_t>(b) * T * H + h) * hd);
+                Ck[i] = dE + static_cast<size_t>(i) * T * hd;
             }
         }
         attn_sbgemm(true, false, T, hd, T, 1.0f,
-                    Ak.data(), T, dS, (size_t)BH * T * T,
-                    Bk.data(), H * hd, q, (size_t)B * T * H * hd,
+                    As.data(), T, probs, static_cast<size_t>(BH) * T * T,
+                    Bs.data(), H * hd, q, static_cast<size_t>(B) * T * H * hd,
                     0.0f, Ck.data(), hd, BH,
                     true);
-        attn_sbgemm(true, false, T, hd, T, 1.0f,
-                    Av.data(), T, probs, (size_t)BH * T * T,
-                    Bv.data(), H * hd, dout, (size_t)B * T * H * hd,
-                    0.0f, Cv.data(), hd, BH,
-                    true);
+    }
+    {
         dim3 grid(T, KV, B);
         k_attn_group_reduce<<<grid, 256>>>(dE, dk, T, H, KV, hd);
         CU_CHECK2(cudaGetLastError());
-        k_attn_group_reduce<<<grid, 256>>>(dE + (size_t)BH * T * hd, dv, T, H, KV, hd);
+        k_attn_group_reduce<<<grid, 256>>>(
+            dE + static_cast<size_t>(BH) * T * hd, dv, T, H, KV, hd);
         CU_CHECK2(cudaGetLastError());
     }
 }
