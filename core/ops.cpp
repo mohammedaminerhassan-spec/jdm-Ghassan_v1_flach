@@ -485,6 +485,22 @@ void add_inplace(Device dev, float* a, const float* b, i64 n) {
     GAI_DISPATCH(dev, add_inplace(a, b, n));
 }
 
+void muon_ns_update(Device dev, float* x, const float* y,
+                    float alpha, float beta, i64 n) {
+    if (n <= 0) return;
+    GAI_CHECK(x != nullptr && y != nullptr, "muon_ns_update: null input");
+    GAI_CHECK(std::isfinite(alpha) && std::isfinite(beta),
+              "muon_ns_update: non-finite coefficient");
+#ifdef GAI_CUDA
+    if (dev == Device::CUDA) {
+        cuda_ops::muon_ns_update(x, y, alpha, beta, n);
+        return;
+    }
+#endif
+    GAI_CHECK(dev == Device::CPU, "muon_ns_update: CUDA requested in CPU-only build");
+    cpu::muon_ns_update(x, y, alpha, beta, n);
+}
+
 void add_bias(Device dev, const float* b, float* y, i64 rows, int cols) {
     GAI_DISPATCH(dev, add_bias(b, y, rows, cols));
 }
