@@ -10,7 +10,8 @@ namespace gai {
 
 ChatSession::ChatSession(Generator& gen, ChatOptions opts)
     : gen_(gen), opts_(std::move(opts)) {
-    GAI_CHECK(opts_.max_history_turns >= 0, "chat history turns must be >= 0");
+    GAI_CHECK(opts_.max_history_turns >= 0 && opts_.max_history_turns <= 4096,
+              "chat history turns must be within 0..4096");
     GAI_CHECK(opts_.gen.max_new_tokens >= 0, "chat max tokens must be >= 0");
     if (!opts_.system.empty()) {
         history_.push_back({Role::System, opts_.system, ""});
@@ -40,12 +41,12 @@ void ChatSession::set_system(const std::string& s) {
 
 void ChatSession::trim_history() {
     const size_t sys = (!history_.empty() && history_.front().role == Role::System) ? 1 : 0;
-    const size_t max_msgs = sys + static_cast<size_t>(2 * opts_.max_history_turns);
+    const size_t max_msgs = sys + 2u * static_cast<size_t>(opts_.max_history_turns);
     if (history_.size() <= max_msgs) return;
 
     std::vector<Message> trimmed;
     if (sys) trimmed.push_back(history_.front());
-    const size_t keep = static_cast<size_t>(2 * opts_.max_history_turns);
+    const size_t keep = 2u * static_cast<size_t>(opts_.max_history_turns);
     const size_t want = std::max<size_t>(1, keep);
     size_t keep_from = history_.size() - std::min(want, history_.size() - sys);
     size_t first_user = history_.size();
