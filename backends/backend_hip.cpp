@@ -91,32 +91,44 @@ __global__ void k_flash_attn_hip(
     const float* vh = v_  + b * kvs + static_cast<size_t>(kvh) * T * hd;
     float*       oh = out + b * qs  + (static_cast<size_t>(tq) * H  + h)   * hd;
 
-    // Online softmax per token (causal)
-    extern __shared__ float smem_acc[];  // size = hd * sizeof(float)
-    float* acc = smem_acc;
-    
-    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+    // Online softmax per token (causal). Use an explicit shared-memory
+    // reduction instead of CUDA's 32-lane shuffle mask: HIP may execute
+    // 32- or 64-lane waves depending on architecture, while this CTA has
+    // exactly WARP_SIZE logical workers.
+    extern __shared__ float smem[];
+    float* acc = smem;
+    float* dot_smem = smem + hd;
+
+    for (int d = tid; d < hd; d += blockDim.x)
         acc[d] = 0.0f;
-    }
     __syncthreads();
 
     float m = -1e30f, lse = 0.f;
 
     for (int j = 0; j <= tq; ++j) {
-        // dot(q, k[j]) — each thread handles one dimension
-        float dot = 0.f;
-        for (int d = tid; d < hd; d += WARP_SIZE)
-            dot += qh[d] * kh[j * hd + d];
-        // Warp reduction
-        for (int off = WARP_SIZE/2; off >= 1; off >>= 1)
-            dot += __shfl_down_sync(0xffffffffu, dot, off);
-        dot = __shfl_sync(0xffffffffu, dot, 0) * scale;
+        // Each worker computes a partial dot product over its strided dims.
+        float partial = 0.0f;
+        for (int d = tid; d < hd; d += blockDim.x)
+            partial = fmaf(qh[d], kh[j * hd + d], partial);
+        dot_smem[tid] = partial;
+        __syncthreads();
 
-        float m_new = fmaxf(m, dot);
-        float alpha = expf(m - m_new);
-        lse  = lse * alpha + expf(dot - m_new);
-        for (int d = tid; d < hd; d += WARP_SIZE)
-            acc[d] = acc[d] * alpha + expf(dot - m_new) * vh[j * hd + d];
+        // One deterministic reduction across every logical CTA worker.
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (int lane = 0; lane < blockDim.x; ++lane)
+                sum += dot_smem[lane];
+            dot_smem[0] = sum;
+        }
+        __syncthreads();
+        const float dot = dot_smem[0] * scale;
+
+        const float m_new = fmaxf(m, dot);
+        const float alpha = expf(m - m_new);
+        const float beta = expf(dot - m_new);
+        lse = lse * alpha + beta;
+        for (int d = tid; d < hd; d += blockDim.x)
+            acc[d] = acc[d] * alpha + beta * vh[j * hd + d];
         m = m_new;
     }
     __syncthreads();
@@ -133,7 +145,7 @@ void attention_forward_hip(
 {
     dim3 grid(B * H, T);
     dim3 block(WARP_SIZE); // one wavefront per token
-    size_t shmem_size = static_cast<size_t>(hd) * sizeof(float);
+    size_t shmem_size = static_cast<size_t>(hd + WARP_SIZE) * sizeof(float);
     hipLaunchKernelGGL(k_flash_attn_hip, grid, block, shmem_size, 0,
                        q, k, v, out, T, H, KV, hd, scale, B);
     HIP_CHECK(hipGetLastError());
