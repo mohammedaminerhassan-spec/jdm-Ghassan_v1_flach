@@ -201,7 +201,7 @@ void vit_extract_patches(const float* pixels_chw, float* patches,
               "vision patch extraction: flattened patch size exceeds INT_MAX");
     const int total = static_cast<int>(total64);
     const int block = 256;
-    const int grid = (total + block - 1) / block;
+    const int grid = (total - 1) / block + 1;
     k_vit_extract_patches<<<grid, block>>>(pixels_chw, patches, image_size, patch_size, channels, pps);
     VIS_CU_CHECK(cudaGetLastError());
 }
@@ -216,7 +216,7 @@ void vit_spatial_pool_2x2(const float* in_patches, float* out_pooled, int S, int
               "vision spatial pool: flattened tensor exceeds INT_MAX");
     const int total = static_cast<int>(total64);
     const int block = 256;
-    const int grid = (total + block - 1) / block;
+    const int grid = (total - 1) / block + 1;
     k_vit_spatial_pool_2x2<<<grid, block>>>(in_patches, out_pooled, S, D);
     VIS_CU_CHECK(cudaGetLastError());
 }
