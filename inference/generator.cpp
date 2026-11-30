@@ -35,7 +35,8 @@ inline void linear_param(Device dev, const Tensor& w, const float* x, float* y,
 }
 
 void strip_stop_marker_text(std::string& text,
-                            const std::vector<std::string>& stop_strings) {
+                            const std::vector<std::string>& stop_strings,
+                            bool remove_partial_suffix) {
     size_t first_match = std::string::npos;
     for (const std::string& stop : stop_strings) {
         if (stop.empty()) continue;
@@ -49,6 +50,7 @@ void strip_stop_marker_text(std::string& text,
         return;
     }
 
+    if (!remove_partial_suffix) return;
     size_t held_suffix = 0;
     for (const std::string& stop : stop_strings) {
         if (stop.size() < 2) continue;
@@ -1080,6 +1082,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
     std::vector<PendingStreamPiece> pending_stream;
     bool cancelled = false;
     bool stop_string_hit = false;
+    last_stop_string_hit_ = false;
     const int limit = cfg.max_new_tokens;
     const int V = model_.config().vocab_size;
     Device dev = model_.device();
@@ -1155,6 +1158,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         if (first_stop != std::string::npos) {
             if (!emit_pending(first_stop)) return false;
             stop_string_hit = true;
+            last_stop_string_hit_ = true;
             return false;
         }
         if (final_flush || max_stop_len == 0) {
@@ -1297,7 +1301,7 @@ std::string Generator::complete(const std::string& prompt, const GenerationConfi
     if (after_prefill) after_prefill();
     std::vector<i32> gen = generate(cfg, on_token);
     std::string text = tok_.decode(gen, true);
-    strip_stop_marker_text(text, cfg.stop_strings);
+    strip_stop_marker_text(text, cfg.stop_strings, last_stop_string_hit_);
     return cfg.echo_prompt ? prompt + text : text;
 }
 
@@ -1370,7 +1374,7 @@ std::string Generator::chat(const std::vector<Message>& msgs, const GenerationCo
     }
     if (reasoning_out) *reasoning_out = tok_.decode(reasoning, true);
     std::string answer_text = tok_.decode(answer, true);
-    strip_stop_marker_text(answer_text, cfg.stop_strings);
+    strip_stop_marker_text(answer_text, cfg.stop_strings, last_stop_string_hit_);
     return answer_text;
 }
 
