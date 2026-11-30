@@ -1210,6 +1210,33 @@ void adamw_step(Device dev, float* w, const float* g, float* m, float* v, i64 n,
     GAI_DISPATCH(dev, adamw_step(w, g, m, v, n, lr, b1, b2, eps, wd, bc1, bc2, grad_scale));
 }
 
+void adamw_step_multi(Device dev, const std::vector<AdamWParamView>& params,
+                      float lr, float b1, float b2, float eps,
+                      float bc1, float bc2, float grad_scale) {
+    if (params.empty()) return;
+    for (const AdamWParamView& p : params) {
+        GAI_CHECK(p.numel >= 0, "adamw_step_multi: negative parameter length");
+        GAI_CHECK(p.numel == 0 ||
+                  (p.weight && p.grad && p.first_moment && p.second_moment),
+                  "adamw_step_multi: null pointer for non-empty parameter");
+        GAI_CHECK(std::isfinite(p.weight_decay) && p.weight_decay >= 0.0f,
+                  "adamw_step_multi: invalid per-parameter weight decay");
+    }
+#ifdef GAI_CUDA
+    if (dev == Device::CUDA) {
+        cuda_ops::adamw_step_multi(params, lr, b1, b2, eps, bc1, bc2, grad_scale);
+        return;
+    }
+#endif
+    GAI_CHECK(dev == Device::CPU, "adamw_step_multi: CUDA device requested but CUDA is unavailable");
+    for (const AdamWParamView& p : params) {
+        if (p.numel <= 0) continue;
+        cpu::adamw_step(p.weight, p.grad, p.first_moment, p.second_moment,
+                        p.numel, lr, b1, b2, eps, p.weight_decay,
+                        bc1, bc2, grad_scale);
+    }
+}
+
 void lion_step(Device dev, float* w, const float* g, float* m, i64 n,
                float lr, float b1, float b2, float wd, float grad_scale) {
     GAI_DISPATCH(dev, lion_step(w, g, m, n, lr, b1, b2, wd, grad_scale));
