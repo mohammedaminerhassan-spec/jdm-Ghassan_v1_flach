@@ -43,7 +43,7 @@ int main() {
     if (probe != cudaSuccess || device_count == 0) {
         (void)cudaGetLastError();
         std::puts("cuda_optimizer_test: skipped (no CUDA device available)");
-        return 0;
+        return 77;
     }
     require(cudaSetDevice(0) == cudaSuccess, "cudaSetDevice(0) failed");
 
