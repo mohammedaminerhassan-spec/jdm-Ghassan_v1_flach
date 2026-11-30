@@ -101,10 +101,6 @@ void mpi_allreduce_f16_inplace(void* buffer, size_t numel) {
 }
 #endif
 
-namespace gai {}
-}
-#endif
-
 namespace gai {
 
 DistributedContext::~DistributedContext() {
