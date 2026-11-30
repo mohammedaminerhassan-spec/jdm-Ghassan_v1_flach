@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <filesystem>
@@ -787,10 +788,18 @@ bool HFCheckpoint::open(const std::string& dir, bool weights_required) {
         for (const std::string& f : weight_files_) {
             SafeTensorsFile sf;
             if (!sf.open(f)) return false;
-            total_bytes_ += sf.file_size();
+            const uint64_t shard_bytes = static_cast<uint64_t>(sf.file_size());
+            GAI_CHECK(shard_bytes <=
+                      (std::numeric_limits<uint64_t>::max)() - total_bytes_,
+                      "[hf] total safetensors byte count overflow");
+            total_bytes_ += shard_bytes;
             for (const auto& [name, ti] : sf.tensors()) {
-                tensor_info_[name] = ti;
-                tensor_file_[name] = f;
+                if (tensor_info_.find(name) != tensor_info_.end()) {
+                    log_error("[hf] duplicate tensor name across shards: " + name);
+                    return false;
+                }
+                tensor_info_.emplace(name, ti);
+                tensor_file_.emplace(name, f);
             }
             files_[f] = std::move(sf);
         }
