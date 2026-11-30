@@ -76,6 +76,17 @@ int main() {
                 "multi-tensor AdamW disagrees with scalar update for tensor 2");
     }
 
+    float muon_x[19], muon_y[19], muon_reference[19];
+    for (int i = 0; i < 19; ++i) {
+        muon_x[i] = std::sin(static_cast<float>(i) * 0.31f);
+        muon_y[i] = std::cos(static_cast<float>(i) * 0.17f);
+        muon_reference[i] = 1.5f * muon_x[i] - 0.5f * muon_y[i];
+    }
+    ops::muon_ns_update(Device::CPU, muon_x, muon_y, 1.5f, -0.5f, 19);
+    for (int i = 0; i < 19; ++i)
+        require(std::fabs(muon_x[i] - muon_reference[i]) < 1e-7f,
+                "fused Muon Newton-Schulz update differs from reference");
+
     Tensor source({96}, DType::F32, Device::CPU);
     require(source.defined(), "could not allocate source tensor");
     for (i64 i = 0; i < source.numel(); ++i) {
