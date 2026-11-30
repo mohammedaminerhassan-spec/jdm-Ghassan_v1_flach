@@ -275,67 +275,116 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
 }
 
 void attention_backward_ex(const float* q, const float* k, const float* v,
-                           float* probs, const float* dout,
+                           const float* attn_out, const float* dout,
                            float* dq, float* dk, float* dv,
-                           int B, int T, int H, int KV, int hd, float scale, int window) {
+                           int B, int T, int H, int KV, int hd, float scale, int window,
+                           const i32* segment_ids) {
     if (B <= 0 || T <= 0) return;
-    GAI_CHECK(q && k && v && probs && dout && dq && dk && dv,
+    GAI_CHECK(q && k && v && attn_out && dout && dq && dk && dv,
               "attention_backward_ex: null tensor");
     GAI_CHECK(H > 0 && KV > 0 && H % KV == 0 && hd > 0 &&
               window >= 0 && std::isfinite(scale),
               "attention_backward_ex: invalid attention geometry/window/scale");
-    GAI_CHECK(B <= std::numeric_limits<int>::max() / H,
-              "attention_backward_ex: B*H exceeds INT_MAX");
+    GAI_CHECK(B <= std::numeric_limits<int>::max() / H &&
+              B <= std::numeric_limits<int>::max() / KV,
+              "attention_backward_ex: batch/head geometry exceeds INT_MAX");
+
     const int group = H / KV;
-    const size_t qs  = static_cast<size_t>(T) * H  * hd;
+    const size_t qs = static_cast<size_t>(T) * H * hd;
     const size_t kvs = static_cast<size_t>(T) * KV * hd;
 
 #ifdef GAI_OPENMP
     #pragma omp parallel
 #endif
     {
-        thread_local std::vector<float> tld;
-        if (tld.size() < static_cast<size_t>(T)) tld.resize(static_cast<size_t>(T));
+        thread_local std::vector<float> scores;
+        if (scores.size() < static_cast<size_t>(T))
+            scores.resize(static_cast<size_t>(T));
 #ifdef GAI_OPENMP
         #pragma omp for schedule(static)
 #endif
-    for (int bkv = 0; bkv < B * KV; ++bkv) {
-        {
-            int b = bkv / KV;
-            int kvh = bkv % KV;
-            float* dsv = tld.data();
-            for (int hg = 0; hg < group; ++hg) {
-                int h = kvh * group + hg;
-                for (int t = 0; t < T; ++t) {
-                    int j0 = (window > 0) ? (t - window + 1 > 0 ? t - window + 1 : 0) : 0;
-                    float* pr = probs + ((static_cast<size_t>(b) * H + h) * T + t) * T;
-                    const float* go = dout + static_cast<size_t>(b) * qs + (static_cast<size_t>(t) * H + h) * hd;
-                    const float* qh = q + static_cast<size_t>(b) * qs + (static_cast<size_t>(t) * H + h) * hd;
-                    float* dqh = dq + static_cast<size_t>(b) * qs + (static_cast<size_t>(t) * H + h) * hd;
+        // One worker owns a complete KV head. This avoids races while
+        // accumulating dK/dV from all query heads in the GQA group.
+        for (int bkv = 0; bkv < B * KV; ++bkv) {
+            const int b = bkv / KV;
+            const int kvh = bkv % KV;
+            const i32* seg_b = segment_ids
+                ? segment_ids + static_cast<size_t>(b) * T : nullptr;
 
-                    float dot_pg = 0.f;
+            for (int hg = 0; hg < group; ++hg) {
+                const int h = kvh * group + hg;
+                for (int t = 0; t < T; ++t) {
+                    const int j0 = (window > 0) ? std::max(0, t - window + 1) : 0;
+                    const i32 seg_t = seg_b ? seg_b[t] : 0;
+                    const float* qrow =
+                        q + static_cast<size_t>(b) * qs +
+                        (static_cast<size_t>(t) * H + h) * hd;
+                    const float* orow =
+                        attn_out + static_cast<size_t>(b) * qs +
+                        (static_cast<size_t>(t) * H + h) * hd;
+                    const float* gorow =
+                        dout + static_cast<size_t>(b) * qs +
+                        (static_cast<size_t>(t) * H + h) * hd;
+                    float* dqrow =
+                        dq + static_cast<size_t>(b) * qs +
+                        (static_cast<size_t>(t) * H + h) * hd;
+
+                    // Recompute the row's softmax normalizer; no [T,T]
+                    // probability cache is retained from the forward pass.
+                    float row_max = -std::numeric_limits<float>::infinity();
                     for (int j = j0; j <= t; ++j) {
-                        const float* vh = v + static_cast<size_t>(b) * kvs + (static_cast<size_t>(j) * KV + kvh) * hd;
-                        float dpj = dot_f32(go, vh, hd);
-                        dsv[static_cast<size_t>(j - j0)] = dpj;
-                        dot_pg += pr[j] * dpj;
-                        float* dvh = dv + static_cast<size_t>(b) * kvs + (static_cast<size_t>(j) * KV + kvh) * hd;
-                        axpy_f32(dvh, go, pr[j], hd);
+                        if (seg_b && seg_t >= 0 && seg_b[j] != seg_t) {
+                            scores[static_cast<size_t>(j)] =
+                                -std::numeric_limits<float>::infinity();
+                            continue;
+                        }
+                        const float* kj =
+                            k + static_cast<size_t>(b) * kvs +
+                            (static_cast<size_t>(j) * KV + kvh) * hd;
+                        const float score = dot_f32(qrow, kj, hd) * scale;
+                        scores[static_cast<size_t>(j)] = score;
+                        row_max = std::max(row_max, score);
                     }
+                    if (!std::isfinite(row_max)) continue;
+
+                    float row_sum = 0.0f;
                     for (int j = j0; j <= t; ++j) {
-                        const float ds = pr[j] *
-                            (dsv[static_cast<size_t>(j - j0)] - dot_pg) * scale;
-                        pr[j] = ds;
-                        if (ds == 0.0f) continue;
-                        const float* kh = k + static_cast<size_t>(b) * kvs + (static_cast<size_t>(j) * KV + kvh) * hd;
-                        float* dkh = dk + static_cast<size_t>(b) * kvs + (static_cast<size_t>(j) * KV + kvh) * hd;
-                        axpy_f32(dqh, kh, ds, hd);
-                        axpy_f32(dkh, qh, ds, hd);
+                        const float score = scores[static_cast<size_t>(j)];
+                        if (!std::isfinite(score)) continue;
+                        row_sum += std::exp(score - row_max);
+                    }
+                    if (!(row_sum > 0.0f) || !std::isfinite(row_sum)) continue;
+
+                    // Delta = sum_j(P_j * dP_j) = dot(dO, O), where O is
+                    // the saved forward attention output for this query.
+                    const float delta = dot_f32(gorow, orow, hd);
+                    const float inv_sum = 1.0f / row_sum;
+                    for (int j = j0; j <= t; ++j) {
+                        const float score = scores[static_cast<size_t>(j)];
+                        if (!std::isfinite(score)) continue;
+                        const float p = std::exp(score - row_max) * inv_sum;
+                        const float* kj =
+                            k + static_cast<size_t>(b) * kvs +
+                            (static_cast<size_t>(j) * KV + kvh) * hd;
+                        const float* vj =
+                            v + static_cast<size_t>(b) * kvs +
+                            (static_cast<size_t>(j) * KV + kvh) * hd;
+                        const float dp = dot_f32(gorow, vj, hd);
+                        const float ds = p * (dp - delta) * scale;
+
+                        float* dkj =
+                            dk + static_cast<size_t>(b) * kvs +
+                            (static_cast<size_t>(j) * KV + kvh) * hd;
+                        float* dvj =
+                            dv + static_cast<size_t>(b) * kvs +
+                            (static_cast<size_t>(j) * KV + kvh) * hd;
+                        axpy_f32(dqrow, kj, ds, hd);
+                        axpy_f32(dkj, qrow, ds, hd);
+                        axpy_f32(dvj, gorow, p, hd);
                     }
                 }
             }
         }
-    }
     }
 }
 
