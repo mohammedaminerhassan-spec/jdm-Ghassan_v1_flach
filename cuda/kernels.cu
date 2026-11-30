@@ -31,6 +31,52 @@ static inline int grid_for(i64 n, int block) {
 static thread_local void*  g_ws = nullptr;
 static thread_local size_t g_ws_bytes = 0;
 
+// Small device-side descriptor table shared by multi-tensor optimizer updates
+// and multi-tensor norm reduction. Capacity is retained across training steps.
+static thread_local void*  g_multi_descs = nullptr;
+static thread_local size_t g_multi_descs_bytes = 0;
+static thread_local int    g_multi_descs_device = -1;
+
+struct AdamWDeviceParam {
+    float* weight;
+    const float* grad;
+    float* first_moment;
+    float* second_moment;
+    i64 numel;
+    i64 first_block;
+    float weight_decay;
+};
+
+struct NormDeviceSpan {
+    const float* grad;
+    i64 numel;
+    i64 first_block;
+};
+
+static void* multi_desc_workspace(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    int current_device = -1;
+    CU_CHECK(cudaGetDevice(&current_device));
+    if (g_multi_descs && g_multi_descs_device != current_device) {
+        CU_CHECK(cudaFree(g_multi_descs));
+        g_multi_descs = nullptr;
+        g_multi_descs_bytes = 0;
+    }
+    if (bytes > g_multi_descs_bytes) {
+        void* fresh = nullptr;
+        CU_CHECK(cudaMalloc(&fresh, bytes));
+        if (g_multi_descs) CU_CHECK(cudaFree(g_multi_descs));
+        g_multi_descs = fresh;
+        g_multi_descs_bytes = bytes;
+        g_multi_descs_device = current_device;
+    } else if (!g_multi_descs) {
+        CU_CHECK(cudaMalloc(&g_multi_descs, bytes));
+        g_multi_descs_bytes = bytes;
+        g_multi_descs_device = current_device;
+    }
+    return g_multi_descs;
+}
+
 struct SceAcc;
 static thread_local SceAcc* g_sce_acc = nullptr;
 
@@ -72,6 +118,10 @@ void free_workspace() {
     if (g_ws) cudaFree(g_ws);
     g_ws = nullptr;
     g_ws_bytes = 0;
+    if (g_multi_descs) cudaFree(g_multi_descs);
+    g_multi_descs = nullptr;
+    g_multi_descs_bytes = 0;
+    g_multi_descs_device = -1;
     if (g_sce_acc) { cudaFree(g_sce_acc); g_sce_acc = nullptr; }
     free_sampling_workspace();
     moe_free_workspace();
@@ -1583,6 +1633,82 @@ void adamw_step(float* w, const float* g, float* m, float* v, i64 n,
     CU_CHECK(cudaGetLastError());
 }
 
+__global__ void k_adamw_multi(const AdamWDeviceParam* params, int count,
+                              i64 total_blocks, float lr,
+                              float b1, float b2, float eps,
+                              float bc1, float bc2, float gscale) {
+    const i64 grid_stride = static_cast<i64>(gridDim.x);
+    for (i64 logical_block = static_cast<i64>(blockIdx.x);
+         logical_block < total_blocks; logical_block += grid_stride) {
+        // The prefix ranges are sorted. A binary search costs little compared
+        // with launching a separate optimizer kernel for every Parameter.
+        int lo = 0;
+        int hi = count;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (params[mid].first_block <= logical_block) lo = mid + 1;
+            else hi = mid;
+        }
+        const int param_index = lo - 1;
+        if (param_index < 0) continue;
+        const AdamWDeviceParam p = params[param_index];
+        const i64 local_block = logical_block - p.first_block;
+        const i64 begin = local_block * static_cast<i64>(blockDim.x) +
+                          static_cast<i64>(threadIdx.x);
+        if (begin >= p.numel) continue;
+        const i64 end = min(begin + static_cast<i64>(gridDim.x) * 0 +
+                            static_cast<i64>(blockDim.x), p.numel);
+        for (i64 i = begin; i < end; i += static_cast<i64>(blockDim.x)) {
+            const float gi = p.grad[i] * gscale;
+            const float mi = b1 * p.first_moment[i] + (1.0f - b1) * gi;
+            const float vi = b2 * p.second_moment[i] + (1.0f - b2) * gi * gi;
+            p.first_moment[i] = mi;
+            p.second_moment[i] = vi;
+            float update = (mi / bc1) / (sqrtf(vi / bc2) + eps);
+            if (p.weight_decay != 0.0f) update += p.weight_decay * p.weight[i];
+            p.weight[i] -= lr * update;
+        }
+    }
+}
+
+void adamw_step_multi(const std::vector<ops::AdamWParamView>& params,
+                      float lr, float b1, float b2, float eps,
+                      float bc1, float bc2, float gscale) {
+    if (params.empty()) return;
+    GAI_CHECK(params.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
+              "adamw_step_multi: parameter count exceeds INT_MAX");
+
+    std::vector<AdamWDeviceParam> host;
+    host.reserve(params.size());
+    i64 total_blocks = 0;
+    constexpr i64 kBlock = 256;
+    for (const ops::AdamWParamView& p : params) {
+        if (p.numel <= 0) continue;
+        GAI_CHECK(p.weight && p.grad && p.first_moment && p.second_moment,
+                  "adamw_step_multi: null CUDA pointer for non-empty parameter");
+        const i64 blocks = p.numel / kBlock + (p.numel % kBlock != 0 ? 1 : 0);
+        GAI_CHECK(blocks > 0 && total_blocks <= std::numeric_limits<i64>::max() - blocks,
+                  "adamw_step_multi: total block count overflow");
+        host.push_back(AdamWDeviceParam{
+            p.weight, p.grad, p.first_moment, p.second_moment,
+            p.numel, total_blocks, p.weight_decay
+        });
+        total_blocks += blocks;
+    }
+    if (host.empty()) return;
+
+    GAI_CHECK(host.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
+              "adamw_step_multi: active parameter count exceeds INT_MAX");
+    const size_t bytes = host.size() * sizeof(AdamWDeviceParam);
+    auto* device_params = static_cast<AdamWDeviceParam*>(multi_desc_workspace(bytes));
+    CU_CHECK(cudaMemcpy(device_params, host.data(), bytes, cudaMemcpyHostToDevice));
+
+    const int grid = static_cast<int>(std::min<i64>(total_blocks, 65535));
+    k_adamw_multi<<<grid, 256>>>(device_params, static_cast<int>(host.size()),
+                                  total_blocks, lr, b1, b2, eps, bc1, bc2, gscale);
+    CU_CHECK(cudaGetLastError());
+}
+
 __global__ void k_lion(float* w, const float* g, float* m, i64 n,
                        float lr, float b1, float b2, float wd, float gscale) {
     i64 i = blockIdx.x * i64(blockDim.x) + threadIdx.x;
@@ -1645,26 +1771,115 @@ double global_sq_norm(const float* g, i64 n) {
     return s;
 }
 
-double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& parts) {
-    const int block = 256;
-    const int grid = 16;
-    size_t nparts = 0;
-    for (auto& pr : parts) if (pr.second > 0) ++nparts;
-    if (nparts == 0) return 0.0;
-    float* partial = static_cast<float*>(workspace(sizeof(float) * grid * nparts));
-    size_t sh = sizeof(float) * ((block + WARP - 1) / WARP + 1);
-    size_t off = 0;
-    for (auto& pr : parts) {
-        if (pr.second <= 0) continue;
-        k_sqnorm<<<grid, block, sh>>>(pr.first, pr.second, partial + off);
-        off += grid;
+__global__ void k_sqnorm_multi(const NormDeviceSpan* spans, int count,
+                               i64 total_blocks, float* partial) {
+    extern __shared__ float smem[];
+    constexpr i64 kElementsPerBlock = 1024;
+    for (i64 logical_block = static_cast<i64>(blockIdx.x);
+         logical_block < total_blocks;
+         logical_block += static_cast<i64>(gridDim.x)) {
+        int lo = 0;
+        int hi = count;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (spans[mid].first_block <= logical_block) lo = mid + 1;
+            else hi = mid;
+        }
+        const int span_index = lo - 1;
+        if (span_index < 0) continue;
+        const NormDeviceSpan span = spans[span_index];
+        const i64 local_block = logical_block - span.first_block;
+        const i64 base = local_block * kElementsPerBlock +
+                         static_cast<i64>(threadIdx.x);
+
+        double sum = 0.0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const i64 index = base + static_cast<i64>(j) * blockDim.x;
+            if (index < span.numel) {
+                const double value = static_cast<double>(span.grad[index]);
+                sum += value * value;
+            }
+        }
+        const float reduced = block_sum(static_cast<float>(sum), smem);
+        if (threadIdx.x == 0) partial[logical_block] = reduced;
     }
+}
+
+double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& parts) {
+    size_t active = 0;
+    for (const auto& part : parts) {
+        GAI_CHECK(part.second >= 0, "global_sq_norm_multi: negative tensor length");
+        if (part.second > 0) {
+            GAI_CHECK(part.first != nullptr, "global_sq_norm_multi: null tensor pointer");
+            ++active;
+        }
+    }
+    if (active == 0) return 0.0;
+    GAI_CHECK(active <= static_cast<size_t>(std::numeric_limits<int>::max()),
+              "global_sq_norm_multi: active tensor count exceeds INT_MAX");
+
+    constexpr i64 kElementsPerBlock = 1024;
+    std::vector<NormDeviceSpan> host;
+    host.reserve(active);
+    i64 total_blocks = 0;
+    for (const auto& part : parts) {
+        if (part.second <= 0) continue;
+        const i64 blocks = part.second / kElementsPerBlock +
+                           (part.second % kElementsPerBlock != 0 ? 1 : 0);
+        GAI_CHECK(blocks > 0 &&
+                  total_blocks <= std::numeric_limits<i64>::max() - blocks,
+                  "global_sq_norm_multi: total block count overflow");
+        host.push_back(NormDeviceSpan{part.first, part.second, total_blocks});
+        total_blocks += blocks;
+    }
+
+    GAI_CHECK(total_blocks <= static_cast<i64>(std::numeric_limits<int>::max()) * 1024,
+              "global_sq_norm_multi: partial count is unreasonable");
+    const size_t desc_bytes = host.size() * sizeof(NormDeviceSpan);
+    auto* device_spans = static_cast<NormDeviceSpan*>(multi_desc_workspace(desc_bytes));
+    CU_CHECK(cudaMemcpy(device_spans, host.data(), desc_bytes, cudaMemcpyHostToDevice));
+
+    // Use the existing thread-local workspace for partials and one double result.
+    const size_t partial_count = static_cast<size_t>(total_blocks);
+    GAI_CHECK(partial_count <=
+              ((std::numeric_limits<size_t>::max)() - sizeof(double) - sizeof(float)) /
+                  sizeof(float),
+              "global_sq_norm_multi: workspace size overflow");
+    const size_t result_offset_floats = (partial_count + 1u) & ~size_t(1u);
+    const size_t required_bytes = result_offset_floats * sizeof(float) + sizeof(double);
+    auto* base = static_cast<unsigned char*>(workspace(required_bytes));
+    float* partial = reinterpret_cast<float*>(base);
+    double* result = reinterpret_cast<double*>(base + result_offset_floats * sizeof(float));
+
+    const int grid = static_cast<int>(std::min<i64>(total_blocks, 65535));
+    const size_t sh = sizeof(float) * ((256 + WARP - 1) / WARP + 1);
+    k_sqnorm_multi<<<grid, 256, sh>>>(device_spans, static_cast<int>(host.size()),
+                                      total_blocks, partial);
     CU_CHECK(cudaGetLastError());
-    std::vector<float> hp(off);
-    CU_CHECK(cudaMemcpy(hp.data(), partial, sizeof(float) * off, cudaMemcpyDeviceToHost));
-    double s = 0.0;
-    for (float v : hp) s += (double)v;
-    return s;
+
+    // Accumulate per-block FP32 partials in FP64, then transfer only one scalar.
+    // This preserves the old FP64 host accumulation while avoiding a large D2H copy.
+    auto reduce_partials = [] __global__ (const float* values, i64 n, double* out) {
+        extern __shared__ double shared[];
+        double local = 0.0;
+        for (i64 i = static_cast<i64>(threadIdx.x); i < n; i += blockDim.x)
+            local += static_cast<double>(values[i]);
+        shared[threadIdx.x] = local;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride)
+                shared[threadIdx.x] += shared[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) out[0] = shared[0];
+    };
+    reduce_partials<<<1, 256, 256 * sizeof(double)>>>(partial, total_blocks, result);
+    CU_CHECK(cudaGetLastError());
+
+    double host_result = 0.0;
+    CU_CHECK(cudaMemcpy(&host_result, result, sizeof(double), cudaMemcpyDeviceToHost));
+    return host_result;
 }
 
 }
