@@ -8,6 +8,7 @@
 
 #include <sycl/sycl.hpp>
 #include <oneapi/mkl.hpp>
+#include <cmath>
 
 namespace gai {
 namespace sycl_backend {
@@ -74,9 +75,13 @@ void attention_forward_sycl(
         const float* q, const float* k, const float* v, float* out,
         int B, int T, int H, int KV, int hd, float scale)
 {
+    GAI_CHECK(q && k && v && out, "SYCL attention: null tensor");
+    GAI_CHECK(B > 0 && T > 0 && H > 0 && KV > 0 && H % KV == 0 &&
+              hd > 0 && hd <= 128 && std::isfinite(scale),
+              "SYCL attention: invalid geometry, head_dim, or scale");
     const int group = H / KV;
-    sycl::range<2> global{static_cast<size_t>(B * H),
-                           static_cast<size_t>(T)};
+    const size_t bh = static_cast<size_t>(B) * static_cast<size_t>(H);
+    sycl::range<2> global{bh, static_cast<size_t>(T)};
     sycl::range<2> local{1, FA_WG};  // 1 work-item per query token
 
     // Each work-item handles: one query token q[tq], iterates over KV
@@ -95,25 +100,26 @@ void attention_forward_sycl(
                 const size_t stride_kv = static_cast<size_t>(T) * KV * hd;
 
                 const float* qh = q   + b * stride_q  + (tq * H + h) * hd;
-                const float* kh = k   + b * stride_kv + kvh * T * hd;
-                const float* vh = v   + b * stride_kv + kvh * T * hd;
+                // Q/K/V use token-major model storage: [B,T,heads,hd].
+                const float* kh = k + b * stride_kv + kvh * hd;
+                const float* vh = v + b * stride_kv + kvh * hd;
                 float*       oh = out + b * stride_q  + (tq * H + h) * hd;
 
                 // Online softmax
-                float m = -1e30f, lse = 0.f;
+                float m = -INFINITY, lse = 0.f;
                 // local accumulator (stack-allocated, stays in registers for hd≤128)
                 float acc[128] = {};
                 for (int d = 0; d < hd && d < 128; ++d) acc[d] = 0.f;
 
                 for (int j = 0; j <= tq; ++j) {
                     float dot = 0.f;
-                    for (int d = 0; d < hd; ++d) dot += qh[d] * kh[j * hd + d];
+                    for (int d = 0; d < hd; ++d) dot += qh[d] * kh[static_cast<size_t>(j) * KV * hd + d];
                     dot *= scale;
                     float m_new = sycl::fmax(m, dot);
                     float alpha_v = sycl::exp(m - m_new);
                     lse = lse * alpha_v + sycl::exp(dot - m_new);
                     for (int d = 0; d < hd; ++d)
-                        acc[d] = acc[d] * alpha_v + sycl::exp(dot - m_new) * vh[j * hd + d];
+                        acc[d] = acc[d] * alpha_v + sycl::exp(dot - m_new) * vh[static_cast<size_t>(j) * KV * hd + d];
                     m = m_new;
                 }
                 for (int d = 0; d < hd; ++d) oh[d] = acc[d] / lse;
