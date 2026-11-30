@@ -34,6 +34,37 @@ inline void linear_param(Device dev, const Tensor& w, const float* x, float* y,
         ops::linear_forward(dev, x, w.f32(), y, M, K, N);
 }
 
+void strip_stop_marker_text(std::string& text,
+                            const std::vector<std::string>& stop_strings) {
+    size_t first_match = std::string::npos;
+    for (const std::string& stop : stop_strings) {
+        if (stop.empty()) continue;
+        const size_t pos = text.find(stop);
+        if (pos != std::string::npos &&
+            (first_match == std::string::npos || pos < first_match))
+            first_match = pos;
+    }
+    if (first_match != std::string::npos) {
+        text.resize(first_match);
+        return;
+    }
+
+    size_t held_suffix = 0;
+    for (const std::string& stop : stop_strings) {
+        if (stop.size() < 2) continue;
+        size_t candidate = std::min(stop.size() - 1, text.size());
+        while (candidate > held_suffix) {
+            if (text.compare(text.size() - candidate, candidate,
+                             stop, 0, candidate) == 0) {
+                held_suffix = candidate;
+                break;
+            }
+            --candidate;
+        }
+    }
+    if (held_suffix > 0) text.resize(text.size() - held_suffix);
+}
+
 }
 
 std::string GenerationStats::summary() const {
@@ -1266,6 +1297,7 @@ std::string Generator::complete(const std::string& prompt, const GenerationConfi
     if (after_prefill) after_prefill();
     std::vector<i32> gen = generate(cfg, on_token);
     std::string text = tok_.decode(gen, true);
+    strip_stop_marker_text(text, cfg.stop_strings);
     return cfg.echo_prompt ? prompt + text : text;
 }
 
@@ -1337,7 +1369,9 @@ std::string Generator::chat(const std::vector<Message>& msgs, const GenerationCo
         reasoning.clear();
     }
     if (reasoning_out) *reasoning_out = tok_.decode(reasoning, true);
-    return tok_.decode(answer, true);
+    std::string answer_text = tok_.decode(answer, true);
+    strip_stop_marker_text(answer_text, cfg.stop_strings);
+    return answer_text;
 }
 
 std::string Generator::complete_multimodal(const std::string& prompt,
