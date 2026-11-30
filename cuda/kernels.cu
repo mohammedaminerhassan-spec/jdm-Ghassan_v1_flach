@@ -11,6 +11,7 @@
 #include <cfloat>
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 namespace gai {
@@ -1656,9 +1657,8 @@ __global__ void k_adamw_multi(const AdamWDeviceParam* params, int count,
         const i64 begin = local_block * static_cast<i64>(blockDim.x) +
                           static_cast<i64>(threadIdx.x);
         if (begin >= p.numel) continue;
-        const i64 end = min(begin + static_cast<i64>(gridDim.x) * 0 +
-                            static_cast<i64>(blockDim.x), p.numel);
-        for (i64 i = begin; i < end; i += static_cast<i64>(blockDim.x)) {
+        const i64 i = begin;
+        if (i < p.numel) {
             const float gi = p.grad[i] * gscale;
             const float mi = b1 * p.first_moment[i] + (1.0f - b1) * gi;
             const float vi = b2 * p.second_moment[i] + (1.0f - b2) * gi * gi;
@@ -1771,6 +1771,21 @@ double global_sq_norm(const float* g, i64 n) {
     return s;
 }
 
+__global__ void k_reduce_sq_partials(const float* values, i64 n, double* out) {
+    extern __shared__ double shared[];
+    double local = 0.0;
+    for (i64 i = static_cast<i64>(threadIdx.x); i < n; i += blockDim.x)
+        local += static_cast<double>(values[i]);
+    shared[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            shared[threadIdx.x] += shared[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[0] = shared[0];
+}
+
 __global__ void k_sqnorm_multi(const NormDeviceSpan* spans, int count,
                                i64 total_blocks, float* partial) {
     extern __shared__ float smem[];
@@ -1860,21 +1875,7 @@ double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& par
 
     // Accumulate per-block FP32 partials in FP64, then transfer only one scalar.
     // This preserves the old FP64 host accumulation while avoiding a large D2H copy.
-    auto reduce_partials = [] __global__ (const float* values, i64 n, double* out) {
-        extern __shared__ double shared[];
-        double local = 0.0;
-        for (i64 i = static_cast<i64>(threadIdx.x); i < n; i += blockDim.x)
-            local += static_cast<double>(values[i]);
-        shared[threadIdx.x] = local;
-        __syncthreads();
-        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-            if (threadIdx.x < stride)
-                shared[threadIdx.x] += shared[threadIdx.x + stride];
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) out[0] = shared[0];
-    };
-    reduce_partials<<<1, 256, 256 * sizeof(double)>>>(partial, total_blocks, result);
+    k_reduce_sq_partials<<<1, 256, 256 * sizeof(double)>>>(partial, total_blocks, result);
     CU_CHECK(cudaGetLastError());
 
     double host_result = 0.0;
