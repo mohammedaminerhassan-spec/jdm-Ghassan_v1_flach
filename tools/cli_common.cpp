@@ -232,10 +232,10 @@ void apply_common_flags(const Args& a) {
     if (a.flag("silent", false))  set_log_level(LogLevel::Silent);
     if (a.flag("verbose", false)) set_log_level(LogLevel::Debug);
     i64 t = a.num("threads", 0);
-    if (t > 0) {
+    if (t > 0 && t <= std::numeric_limits<int>::max()) {
         set_num_threads(static_cast<int>(t));
     } else if (a.has("threads")) {
-        log_warn("args: ignoring non-positive --threads");
+        log_warn("args: --threads must be within the positive int range");
     }
 }
 
