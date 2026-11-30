@@ -114,8 +114,11 @@ void attention_forward_kv_ex(const float* q, const void* k, const void* v,
                              float scale, int window) {
     if (B <= 0 || Tq <= 0) return;
     GAI_CHECK(q && k && v && out, "attention_forward_kv_ex: null tensor");
-    GAI_CHECK(H > 0 && KV > 0 && H % KV == 0 && hd > 0,
-              "attention_forward_kv_ex: invalid head geometry");
+    GAI_CHECK(Tk > 0 && H > 0 && KV > 0 && H % KV == 0 && hd > 0 &&
+              window >= 0 && std::isfinite(scale),
+              "attention_forward_kv_ex: invalid attention geometry/window/scale");
+    GAI_CHECK(B <= std::numeric_limits<int>::max() / H,
+              "attention_forward_kv_ex: B*H exceeds INT_MAX");
     GAI_CHECK(q_pos_offset >= 0 && q_pos_offset <= Tk &&
               Tq <= Tk - q_pos_offset,
               "attention_forward_kv_ex: query positions exceed KV length");
@@ -178,6 +181,13 @@ void attention_forward_ex(const float* q, const float* k, const float* v,
                           float* out, float* probs,
                           int B, int T, int H, int KV, int hd, float scale, int window,
                           const i32* segment_ids) {
+    if (B <= 0 || T <= 0) return;
+    GAI_CHECK(q && k && v && out, "attention_forward_ex: null tensor");
+    GAI_CHECK(H > 0 && KV > 0 && H % KV == 0 && hd > 0 &&
+              window >= 0 && std::isfinite(scale),
+              "attention_forward_ex: invalid attention geometry/window/scale");
+    GAI_CHECK(B <= std::numeric_limits<int>::max() / H,
+              "attention_forward_ex: B*H exceeds INT_MAX");
     const int group = H / KV;
     const size_t qs  = static_cast<size_t>(T) * H  * hd;
     const size_t kvs = static_cast<size_t>(T) * KV * hd;
@@ -268,6 +278,14 @@ void attention_backward_ex(const float* q, const float* k, const float* v,
                            const float* probs, const float* dout,
                            float* dq, float* dk, float* dv,
                            int B, int T, int H, int KV, int hd, float scale, int window) {
+    if (B <= 0 || T <= 0) return;
+    GAI_CHECK(q && k && v && probs && dout && dq && dk && dv,
+              "attention_backward_ex: null tensor");
+    GAI_CHECK(H > 0 && KV > 0 && H % KV == 0 && hd > 0 &&
+              window >= 0 && std::isfinite(scale),
+              "attention_backward_ex: invalid attention geometry/window/scale");
+    GAI_CHECK(B <= std::numeric_limits<int>::max() / H,
+              "attention_backward_ex: B*H exceeds INT_MAX");
     const int group = H / KV;
     const size_t qs  = static_cast<size_t>(T) * H  * hd;
     const size_t kvs = static_cast<size_t>(T) * KV * hd;
@@ -331,6 +349,12 @@ void attention_decode_ring(const float* q, const float* kcache, const float* vca
                            int pinned_prefix, int cur_len, int cache_max,
                            float scale, float* scratch, int window) {
     GAI_CHECK(H > 0 && KV > 0 && hd > 0, "attention_decode_ring: empty shape");
+    GAI_CHECK(q && kcache && vcache && out,
+              "attention_decode_ring: null tensor");
+    GAI_CHECK(scratch || cur_len == 0,
+              "attention_decode_ring: null scratch for non-empty cache");
+    GAI_CHECK(window >= 0 && std::isfinite(scale),
+              "attention_decode_ring: invalid window or scale");
     GAI_CHECK(H % KV == 0, "attention_decode_ring: H must be a multiple of KV");
     GAI_CHECK(cur_len >= 0 && cache_max >= 0 && cur_len <= cache_max,
               "attention_decode_ring: length exceeds cache capacity");
@@ -377,6 +401,12 @@ void attention_decode_ring_fp16(const float* q, const u16* kcache, const u16* vc
                                 int pinned_prefix, int cur_len, int cache_max,
                                 float scale, float* scratch, int window) {
     GAI_CHECK(H > 0 && KV > 0 && hd > 0, "attention_decode_ring_fp16: empty shape");
+    GAI_CHECK(q && kcache && vcache && out,
+              "attention_decode_ring_fp16: null tensor");
+    GAI_CHECK(scratch || cur_len == 0,
+              "attention_decode_ring_fp16: null scratch for non-empty cache");
+    GAI_CHECK(window >= 0 && std::isfinite(scale),
+              "attention_decode_ring_fp16: invalid window or scale");
     GAI_CHECK(H % KV == 0, "attention_decode_ring_fp16: H must be a multiple of KV");
     GAI_CHECK(cur_len >= 0 && cache_max >= 0 && cur_len <= cache_max,
               "attention_decode_ring_fp16: length exceeds cache capacity");

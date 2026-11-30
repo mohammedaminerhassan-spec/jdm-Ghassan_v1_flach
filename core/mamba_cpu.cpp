@@ -35,6 +35,14 @@ inline void validate_geometry(const char* where, int d, int d_inner, int conv_di
                      where, d, d_inner, conv_dim, n_heads, d_head, d_state, k));
     GAI_CHECK(static_cast<i64>(n_heads) * d_head == d_inner,
               strfmt("%s: n_heads*d_head must equal d_inner", where));
+    GAI_CHECK((conv_dim - d_inner) > 0 && ((conv_dim - d_inner) % 2) == 0,
+              strfmt("%s: conv_dim must be d_inner + 2*state_width", where));
+    const int state_width = (conv_dim - d_inner) / 2;
+    GAI_CHECK(state_width % d_state == 0,
+              strfmt("%s: state_width must be divisible by d_state", where));
+    const int groups = state_width / d_state;
+    GAI_CHECK(groups > 0 && n_heads % groups == 0,
+              strfmt("%s: Mamba state groups must divide n_heads", where));
 }
 }
 
@@ -249,7 +257,14 @@ void mamba2_backward(const float* x,
                      const int32_t* segment_ids) {
     if (B <= 0 || T <= 0) return;
     validate_geometry("mamba backward", d, d_inner, conv_dim, n_heads, d_head, d_state, k);
-    const int proj_size = d_inner + conv_dim + n_heads;
+    GAI_CHECK(B <= std::numeric_limits<int>::max() / T,
+              "mamba backward: B*T exceeds INT_MAX");
+    GAI_CHECK(x && w_in && conv_w && dt_bias && a_log && D && norm_w && w_out && dout,
+              "mamba backward: null required tensor");
+    const i64 proj_size64 = static_cast<i64>(d_inner) + conv_dim + n_heads;
+    GAI_CHECK(proj_size64 <= std::numeric_limits<int>::max(),
+              "mamba backward: projection width exceeds INT_MAX");
+    const int proj_size = static_cast<int>(proj_size64);
     const int N = B * T;
 
     std::vector<float> proj(static_cast<size_t>(N) * proj_size);
@@ -301,8 +316,8 @@ void mamba2_backward(const float* x,
     std::vector<float> y_scan(static_cast<size_t>(N) * d_inner, 0.0f);
     const int inner = n_heads * d_head;
     const int d_state_tot = (conv_dim - d_inner) / 2;
-    const int groups = (d_state > 0) ? d_state_tot / d_state : 1;
-    const int heads_per_group = (groups > 0) ? n_heads / groups : n_heads;
+    const int groups = d_state_tot / d_state;
+    const int heads_per_group = n_heads / groups;
     {
 #ifdef GAI_OPENMP
         #pragma omp parallel for schedule(static) if (B * inner > 4)
@@ -428,11 +443,7 @@ void mamba2_backward(const float* x,
 
     {
         const int d_state_tot = (conv_dim - d_inner) / 2;
-        GAI_CHECK(d_state_tot >= d_state && d_state_tot % d_state == 0,
-                  "mamba backward: inconsistent conv_dim / d_state");
         const int groups = d_state_tot / d_state;
-        GAI_CHECK(groups > 0 && n_heads % groups == 0,
-                  "mamba backward: n_heads must be divisible by n_groups");
         const int heads_per_group = n_heads / groups;
 #ifdef GAI_OPENMP
         #pragma omp parallel
