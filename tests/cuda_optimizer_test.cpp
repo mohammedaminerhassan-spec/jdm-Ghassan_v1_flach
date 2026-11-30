@@ -136,6 +136,26 @@ int main() {
 
     ops::adamw_step_multi(Device::CUDA, {}, lr, beta1, beta2, eps,
                           bc1, bc2, grad_scale);
-    std::puts("cuda_optimizer_test: multi-tensor norm and AdamW parity passed");
+
+    Tensor muon_x({2051}, DType::F32, Device::CPU);
+    Tensor muon_y({2051}, DType::F32, Device::CPU);
+    Tensor muon_expected({2051}, DType::F32, Device::CPU);
+    for (i64 i = 0; i < muon_x.numel(); ++i) {
+        const float x = std::sin(static_cast<float>(i) * 0.013f);
+        const float y = std::cos(static_cast<float>(i) * 0.021f);
+        muon_x.f32()[i] = x;
+        muon_y.f32()[i] = y;
+        muon_expected.f32()[i] = 1.5f * x - 0.5f * y;
+    }
+    Tensor gx = muon_x.to(Device::CUDA);
+    Tensor gy = muon_y.to(Device::CUDA);
+    ops::muon_ns_update(Device::CUDA, gx.f32(), gy.f32(), 1.5f, -0.5f, gx.numel());
+    require(cudaDeviceSynchronize() == cudaSuccess,
+            "CUDA fused Muon update execution failed");
+    Tensor gx_cpu = gx.to(Device::CPU);
+    require(max_abs_diff(gx_cpu, muon_expected) < 2e-7f,
+            "CUDA fused Muon update differs from CPU reference");
+
+    std::puts("cuda_optimizer_test: multi-tensor AdamW/norm and fused Muon parity passed");
     return 0;
 }
