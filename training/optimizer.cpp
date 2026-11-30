@@ -115,23 +115,29 @@ double AdamW::step(float lr, float grad_scale) {
     const float bc1 = 1.0f - std::pow(cfg_.beta1, static_cast<float>(t_));
     const float bc2 = 1.0f - std::pow(cfg_.beta2, static_cast<float>(t_));
 
-    for (long long i = 0; i < static_cast<long long>(params.size()); ++i) {
-        Parameter* p = params[static_cast<size_t>(i)];
-        if (!p->g.defined()) continue;
-        if (p->frozen) continue;
-        float wd = p->decay ? cfg_.weight_decay : 0.0f;
+    std::vector<ops::AdamWParamView> update_params;
+    update_params.reserve(params.size());
+    for (size_t i = 0; i < params.size(); ++i) {
+        Parameter* p = params[i];
+        if (!p->g.defined() || p->frozen || p->numel() <= 0) continue;
+        const float wd = p->decay ? cfg_.weight_decay : 0.0f;
 
         if (log_level() <= LogLevel::Debug)
             log_debug(strfmt("[opt] adamw '%s' numel=%lld w=%p g=%p m=%p v=%p",
                              p->name.c_str(), static_cast<long long>(p->numel()),
                              static_cast<const void*>(p->w.f32()),
                              static_cast<const void*>(p->g.f32()),
-                             static_cast<const void*>(m_[static_cast<size_t>(i)].f32()),
-                             static_cast<const void*>(v_[static_cast<size_t>(i)].f32())));
-        ops::adamw_step(dev, p->w.f32(), p->g.f32(), m_[static_cast<size_t>(i)].f32(), v_[static_cast<size_t>(i)].f32(),
-                        p->numel(), lr, cfg_.beta1, cfg_.beta2, cfg_.eps, wd,
-                        bc1, bc2, effective_scale);
+                             static_cast<const void*>(m_[i].f32()),
+                             static_cast<const void*>(v_[i].f32())));
+        update_params.push_back(ops::AdamWParamView{
+            p->w.f32(), p->g.f32(), m_[i].f32(), v_[i].f32(),
+            p->numel(), wd
+        });
     }
+
+    // One multi-tensor dispatch replaces one CUDA kernel launch per Parameter.
+    ops::adamw_step_multi(dev, update_params, lr, cfg_.beta1, cfg_.beta2,
+                          cfg_.eps, bc1, bc2, effective_scale);
     return gnorm;
 }
 
