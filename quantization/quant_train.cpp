@@ -605,9 +605,11 @@ void quantized_linear_backward(const Tensor& x, const QuantizedTensor& w,
               x.ndim() == 2 && w.original_shape.size() == 2,
               "quantized_linear_backward: invalid tensor types/shapes");
     const i64 M = x.shape()[0], K = x.shape()[1], N = w.original_shape[0];
-    GAI_CHECK(w.original_shape[1] == K && dy.shape() == std::vector<i64>{M, N} &&
-              dx.shape() == std::vector<i64>{M, K} &&
-              dw.shape() == std::vector<i64>{N, K},
+    const std::vector<i64> expected_dy_shape{M, N};
+    const std::vector<i64> expected_dx_shape{M, K};
+    const std::vector<i64> expected_dw_shape{N, K};
+    GAI_CHECK(w.original_shape[1] == K && dy.shape() == expected_dy_shape &&
+              dx.shape() == expected_dx_shape && dw.shape() == expected_dw_shape,
               "quantized_linear_backward: matrix shape mismatch");
     Tensor w_fp32 = dequantize(w);
     Tensor dw_fp32({N, K}, DType::F32, x.device());
