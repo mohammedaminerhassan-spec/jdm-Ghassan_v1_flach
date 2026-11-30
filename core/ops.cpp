@@ -122,7 +122,6 @@ static std::atomic<u64> g_perf_opt_us{0};
 static std::atomic<u64> g_perf_muon_ns{0};
 static std::atomic<u64> g_perf_muon_ns_iters{0};
 static std::atomic<u64> g_perf_muon_ns_us{0};
-} // namespace
 
 // Perf note functions (in gai::ops namespace to match header declarations)
 void perf_note_fp16_gemm() { g_perf_fp16.fetch_add(1, std::memory_order_relaxed); }
