@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -64,7 +65,17 @@ static void mamba2_forward_impl(const float* x,
                     float* conv_state = nullptr) {
     if (B <= 0 || T <= 0) return;
     validate_geometry("mamba forward", d, d_inner, conv_dim, n_heads, d_head, d_state, k);
-    const int proj_size = d_inner + conv_dim + n_heads;
+    GAI_CHECK(B <= std::numeric_limits<int>::max() / T,
+              "mamba forward: B*T exceeds INT_MAX");
+    GAI_CHECK(x && w_in && conv_w && dt_bias && a_log && D && norm_w &&
+              w_out && state && out,
+              "mamba forward: null required tensor");
+    GAI_CHECK(std::isfinite(eps) && eps > 0.0f,
+              "mamba forward: eps must be finite and positive");
+    const i64 proj_size64 = static_cast<i64>(d_inner) + conv_dim + n_heads;
+    GAI_CHECK(proj_size64 <= std::numeric_limits<int>::max(),
+              "mamba forward: projection width exceeds INT_MAX");
+    const int proj_size = static_cast<int>(proj_size64);
     const int N = B * T;
 
     std::vector<float> proj(static_cast<size_t>(N) * proj_size);
@@ -261,6 +272,8 @@ void mamba2_backward(const float* x,
               "mamba backward: B*T exceeds INT_MAX");
     GAI_CHECK(x && w_in && conv_w && dt_bias && a_log && D && norm_w && w_out && dout,
               "mamba backward: null required tensor");
+    GAI_CHECK(std::isfinite(eps) && eps > 0.0f,
+              "mamba backward: eps must be finite and positive");
     const i64 proj_size64 = static_cast<i64>(d_inner) + conv_dim + n_heads;
     GAI_CHECK(proj_size64 <= std::numeric_limits<int>::max(),
               "mamba backward: projection width exceeds INT_MAX");
