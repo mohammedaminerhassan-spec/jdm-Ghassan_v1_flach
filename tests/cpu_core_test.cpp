@@ -125,6 +125,18 @@ int main() {
         float gpu_penalized_logits[] = {5.0f, 4.0f};
         require(penalty_sampler.sample_preprocessed(gpu_penalized_logits, 2) == 0,
                 "preprocessed sampler changed a GPU-applied repetition penalty");
+
+        SamplingConfig ngram_sampling;
+        ngram_sampling.temperature = 0.0f;
+        ngram_sampling.greedy = true;
+        ngram_sampling.no_repeat_ngram = 2;
+        Sampler ngram_sampler(ngram_sampling);
+        float positive_infinity_logits[] = {
+            0.0f, 0.0f, std::numeric_limits<float>::infinity()
+        };
+        const std::vector<i32> ngram_history{1, 2, 1};
+        require(ngram_sampler.sample(positive_infinity_logits, 3, ngram_history) == 2,
+                "sampler changed positive-infinity handling order relative to no-repeat-ngram");
     }
 
     // FP16 B staging in the CPU GEMM fallback must preserve row-major GEMM
