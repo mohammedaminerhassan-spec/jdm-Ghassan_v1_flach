@@ -1224,7 +1224,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
                 if (host_fallback) {
                     device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,
                                 sizeof(float) * static_cast<size_t>(V));
-                    next = sampler.sample(logits_host_.data(), V, history_);
+                    next = sampler.sample_preprocessed(logits_host_.data(), V);
                 }
             } else {
                 ops::topk_select(dev, logits_dev_.f32(), V, K,
@@ -1249,7 +1249,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
                     // needs the CPU's full-vocabulary uniform selection.
                     device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,
                                 sizeof(float) * static_cast<size_t>(V));
-                    next = sampler.sample(logits_host_.data(), V, history_);
+                    next = sampler.sample_preprocessed(logits_host_.data(), V);
                 } else {
                     next = sampler.sample_candidates(topk_vals_host_.data(),
                                                       topk_ids_host_.data(), K);
