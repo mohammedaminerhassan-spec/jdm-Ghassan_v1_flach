@@ -40,7 +40,7 @@
 
 ## Project scope
 
-Ghassan v1 Flash is a native model runtime and training codebase. The main execution code is C++20; CUDA translation units use the CUDA language standard selected in CMake. Python is not required to run the compiled C++ executables.
+Ghassan v1 Flash is a native model runtime and training codebase. The host code is C++20; CMake configures CUDA translation units as CUDA C++17. Python is not required to run the compiled C++ executables.
 
 The repository contains:
 
@@ -549,7 +549,7 @@ g_{scale} = \frac{1}{N_{tok}\cdot d_{scale}}
 
 where \(d_{scale}\) is the active loss-scale multiplier. This converts accumulated scaled gradients into a token-normalized update. The optimizer then computes the global gradient norm and applies clipping when configured.
 
-For FP16 GEMM training, the dynamic loss scaler halves its scale after a non-finite gradient norm. After the configured number of clean steps, it can grow the scale again up to its configured cap. BF16/FP32 runs do not need the same FP16 overflow-driven scaling behavior.
+For FP16 GEMM training, the dynamic loss scaler halves its scale after a non-finite gradient norm. After the configured number of clean steps, it can grow the scale again up to its configured cap. In code, scaler updates are gated by the FP16 GEMM-enabled flag and a positive loss-scale setting.
 
 ### Chunked language-model head
 
