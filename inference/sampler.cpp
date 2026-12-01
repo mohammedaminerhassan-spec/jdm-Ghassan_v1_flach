@@ -110,6 +110,18 @@ i32 Sampler::sample(float* logits, int vocab, const std::vector<i32>& history) {
         if (std::isnan(logits[i]))
             logits[i] = -std::numeric_limits<float>::infinity();
     apply_penalties(logits, vocab, history);
+    if (cfg_.no_repeat_ngram > 0)
+        ban_no_repeat_ngram(logits, vocab, history, cfg_.no_repeat_ngram);
+    return sample_preprocessed(logits, vocab);
+}
+
+i32 Sampler::sample_preprocessed(float* logits, int vocab) {
+    GAI_CHECK(logits != nullptr && vocab > 0,
+              "sample_preprocessed requires non-null logits and a positive vocabulary");
+    for (int i = 0; i < vocab; ++i)
+        if (std::isnan(logits[i]))
+            logits[i] = -std::numeric_limits<float>::infinity();
+
     int positive_infinities = 0;
     for (int i = 0; i < vocab; ++i)
         if (logits[i] == std::numeric_limits<float>::infinity())
@@ -127,7 +139,6 @@ i32 Sampler::sample(float* logits, int vocab, const std::vector<i32>& history) {
     for (int i = 0; i < vocab; ++i)
         any_finite = any_finite || std::isfinite(logits[i]);
     if (!any_finite) return 0;
-    if (cfg_.no_repeat_ngram > 0) ban_no_repeat_ngram(logits, vocab, history, cfg_.no_repeat_ngram);
 
     if (cfg_.greedy || cfg_.temperature <= 0.0f || cfg_.top_k == 1) {
         int best = -1;
