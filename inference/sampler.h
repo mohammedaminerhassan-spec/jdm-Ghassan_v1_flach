@@ -32,7 +32,8 @@ public:
 
     i32 sample(float* logits, int vocab, const std::vector<i32>& history);
     // Sample logits after the caller has already applied repetition/frequency penalties.
-    // The caller must also have handled no-repeat-ngram filtering (or have it disabled).
+    // Pass history to apply configured no-repeat-ngram filtering in normal sampler order.
+    // Omit history only when no-repeat-ngram is disabled (the GPU fast path).
     i32 sample_preprocessed(float* logits, int vocab,
                             const std::vector<i32>* history = nullptr);
 
