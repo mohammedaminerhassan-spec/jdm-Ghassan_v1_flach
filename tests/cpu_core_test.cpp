@@ -110,6 +110,21 @@ int main() {
         require(candidate_sampler.sample_candidates(invalid_values,
                                                      invalid_fallback_ids, 2) == 9,
                 "candidate sampler did not handle an all-nonfinite set");
+
+        SamplingConfig penalty_sampling;
+        penalty_sampling.temperature = 0.0f;
+        penalty_sampling.greedy = true;
+        penalty_sampling.top_k = 0;
+        penalty_sampling.repetition_penalty = 2.0f;
+        penalty_sampling.repetition_window = 0;
+        Sampler penalty_sampler(penalty_sampling);
+        float raw_logits[] = {10.0f, 4.0f};
+        const std::vector<i32> penalty_history{0};
+        require(penalty_sampler.sample(raw_logits, 2, penalty_history) == 0,
+                "normal sampler did not apply repetition penalty exactly once");
+        float gpu_penalized_logits[] = {5.0f, 4.0f};
+        require(penalty_sampler.sample_preprocessed(gpu_penalized_logits, 2) == 0,
+                "preprocessed sampler changed a GPU-applied repetition penalty");
     }
 
     // FP16 B staging in the CPU GEMM fallback must preserve row-major GEMM
