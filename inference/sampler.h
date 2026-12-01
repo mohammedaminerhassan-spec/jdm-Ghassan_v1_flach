@@ -33,7 +33,8 @@ public:
     i32 sample(float* logits, int vocab, const std::vector<i32>& history);
     // Sample logits after the caller has already applied repetition/frequency penalties.
     // The caller must also have handled no-repeat-ngram filtering (or have it disabled).
-    i32 sample_preprocessed(float* logits, int vocab);
+    i32 sample_preprocessed(float* logits, int vocab,
+                            const std::vector<i32>* history = nullptr);
 
     i32 sample_candidates(const float* vals, const i32* ids, int K);
 
