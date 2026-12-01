@@ -976,12 +976,16 @@ Trainer::Trainer(Model& model, TrainerConfig cfg)
                     ckpt_cfg.rms_eps == cur.rms_eps &&
                     ckpt_cfg.max_seq_len == cur.max_seq_len &&
                     ckpt_cfg.sliding_window == cur.sliding_window &&
-                    ckpt_cfg.moe_aux_free == cur.moe_aux_free;
+                    ckpt_cfg.moe_aux_free == cur.moe_aux_free &&
+                    ckpt_cfg.z_loss_scale == cur.z_loss_scale &&
+                    ckpt_cfg.moe_aux_scale == cur.moe_aux_scale &&
+                    ckpt_cfg.moe_jitter == cur.moe_jitter;
                 if (!math_same && !cfg_.allow_recipe_drift) {
-                    GAI_FAIL("resume recipe drift: checkpoint was saved with different math "
-                             "(rope_theta/scale/yarn/type, sliding_window, aux_free, rms_eps, max_seq_len). Refusing resume: same "
-                             "weights would compute a different model. Restore the original recipe "
-                             "or pass --allow-recipe-drift (research only)");
+                    GAI_FAIL("resume recipe drift: checkpoint was saved with different compute-affecting settings "
+                             "(rope_theta/scale/yarn/type, sliding_window, aux_free, rms_eps, max_seq_len, "
+                             "z_loss_scale, moe_aux_scale, moe_jitter). Refusing resume: the training recipe "
+                             "would no longer match the checkpoint. Restore the original recipe or pass "
+                             "--allow-recipe-drift (research only)");
                 }
                 if (!math_same)
                     log_warn("[ckpt] resuming WITH recipe drift (--allow-recipe-drift): numerics differ from save time");
