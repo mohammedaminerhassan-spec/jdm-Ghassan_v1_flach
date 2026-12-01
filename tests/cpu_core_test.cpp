@@ -76,6 +76,29 @@ int main() {
                 "multi-tensor AdamW disagrees with scalar update for tensor 2");
     }
 
+    // FP16 B staging in the CPU GEMM fallback must preserve row-major GEMM
+    // semantics, and K==0 must clear C exactly like the CUDA implementation.
+    {
+        const float a[] = {1.0f, 2.0f, 3.0f,
+                           4.0f, 5.0f, 6.0f};
+        const float b_f32[] = {7.0f, 8.0f,
+                               9.0f, 10.0f,
+                               11.0f, 12.0f};
+        u16 b_f16[6]{};
+        ops::convert_f32_to_f16(Device::CPU, b_f32, b_f16, 6);
+        float c_out[4] = {};
+        ops::gemm_nn_half(Device::CPU, a, b_f16, c_out, 2, 2, 3);
+        const float expected[] = {58.0f, 64.0f, 139.0f, 154.0f};
+        for (int i = 0; i < 4; ++i)
+            require(std::fabs(c_out[i] - expected[i]) < 1e-4f,
+                    "FP16 CPU GEMM fallback differs from row-major reference");
+
+        std::fill(std::begin(c_out), std::end(c_out), 123.0f);
+        ops::gemm_nn_half(Device::CPU, nullptr, nullptr, c_out, 2, 2, 0);
+        for (float value : c_out)
+            require(value == 0.0f, "FP16 CPU GEMM K==0 must zero the output");
+    }
+
     float muon_x[19], muon_y[19], muon_reference[19];
     for (int i = 0; i < 19; ++i) {
         muon_x[i] = std::sin(static_cast<float>(i) * 0.31f);
