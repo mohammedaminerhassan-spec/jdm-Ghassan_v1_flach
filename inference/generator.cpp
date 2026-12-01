@@ -1212,15 +1212,48 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
                                      sc.presence_penalty);
             if (want_greedy) {
                 next = ops::argmax_token(dev, logits_dev_.f32(), V);
+                bool host_fallback = next < 0 || next >= V;
+                if (!host_fallback) {
+                    float selected_logit = 0.0f;
+                    device_copy(&selected_logit, Device::CPU,
+                                logits_dev_.f32() + next, dev, sizeof(float));
+                    // The CPU sampler handles +infinity uniformly across the
+                    // complete vocabulary; argmax alone would bias tied +infs.
+                    host_fallback = std::isinf(selected_logit) && selected_logit > 0.0f;
+                }
+                if (host_fallback) {
+                    device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,
+                                sizeof(float) * static_cast<size_t>(V));
+                    next = sampler.sample(logits_host_.data(), V, history_);
+                }
             } else {
                 ops::topk_select(dev, logits_dev_.f32(), V, K,
                                  topk_vals_dev_.f32(), topk_ids_dev_.i32p());
                 device_copy(topk_vals_host_.data(), Device::CPU,
-                            topk_vals_dev_.f32(), dev, sizeof(float) * (size_t)K);
+                            topk_vals_dev_.f32(), dev, sizeof(float) * static_cast<size_t>(K));
                 device_copy(topk_ids_host_.data(), Device::CPU,
-                            topk_ids_dev_.i32p(), dev, sizeof(i32) * (size_t)K);
-                next = sampler.sample_candidates(topk_vals_host_.data(),
-                                                 topk_ids_host_.data(), K);
+                            topk_ids_dev_.i32p(), dev, sizeof(i32) * static_cast<size_t>(K));
+                bool host_fallback = false;
+                for (int i = 0; i < K; ++i) {
+                    const i32 id = topk_ids_host_[static_cast<size_t>(i)];
+                    const float value = topk_vals_host_[static_cast<size_t>(i)];
+                    if (id < 0 || id >= V ||
+                        (std::isinf(value) && value > 0.0f)) {
+                        host_fallback = true;
+                        break;
+                    }
+                }
+                if (host_fallback) {
+                    // Invalid IDs mean the device reduction found fewer than
+                    // K usable values (e.g. all -inf/NaN). Positive infinity
+                    // needs the CPU's full-vocabulary uniform selection.
+                    device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,
+                                sizeof(float) * static_cast<size_t>(V));
+                    next = sampler.sample(logits_host_.data(), V, history_);
+                } else {
+                    next = sampler.sample_candidates(topk_vals_host_.data(),
+                                                      topk_ids_host_.data(), K);
+                }
             }
         } else {
             // A previous fast decode leaves the fresh logits on-device only.
