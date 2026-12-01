@@ -1192,12 +1192,13 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
     };
 
     bool saw_fast = false;
-    const bool use_fast = sc.repetition_window != 0 &&
-                          use_fast_for(static_cast<int>(history_.size()));
     std::vector<i32> stops = cfg.stop_tokens;
     if (stops.empty()) stops.push_back(tok_.eos_id());
     for (int step = 0; step < limit; ++step) {
-
+        // Re-evaluate against the current history: when repetition_window==0,
+        // the full history is eligible only while it fits the GPU history limit.
+        // Falling back later preserves the CPU sampler's unbounded-history semantics.
+        const bool use_fast = use_fast_for(static_cast<int>(history_.size()));
         const int win_now = sc.repetition_window > 0 ? sc.repetition_window
                                                      : static_cast<int>(history_.size());
         if (use_fast) saw_fast = true;
