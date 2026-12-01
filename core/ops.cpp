@@ -286,10 +286,38 @@ void linear_forward_fp16(Device dev, const float* x, const u16* w, float* y, int
 }
 
 void gemm_nn_half(Device dev, const float* A, const u16* B, float* C, int M, int N, int K) {
+    GAI_CHECK(M >= 0 && N >= 0 && K >= 0,
+              "gemm_nn_half: dimensions must be non-negative");
+    if (M == 0 || N == 0) return;
+    GAI_CHECK(C != nullptr, "gemm_nn_half: null output");
+    if (K == 0) {
+        if (dev == Device::CPU) {
+            // Match the CUDA kernel's K==0 behavior without allocating scratch.
+            gemm(dev, false, false, M, N, 0, 1.0f, nullptr, 0,
+                 nullptr, N, 0.0f, C, N);
+            return;
+        }
+#ifdef GAI_CUDA
+        cuda_ops::gemm_nn_half(A, B, C, M, N, K);
+        return;
+#else
+        GAI_FAIL("gemm_nn_half: CUDA device requested but the build has no CUDA support");
+#endif
+    }
+    GAI_CHECK(A != nullptr && B != nullptr,
+              "gemm_nn_half: null input for non-empty product");
     if (dev == Device::CPU) {
-        // CPU fallback: convert B to fp32 and call regular gemm
-        std::vector<float> B_f32(static_cast<size_t>(K) * N);
-        for (int i = 0; i < K * N; ++i) B_f32[i] = fp16_to_fp32(B[i]);
+        // Convert once so the optimized FP32 CPU GEMM reuses each decoded weight.
+        const size_t k = static_cast<size_t>(K);
+        const size_t n = static_cast<size_t>(N);
+        GAI_CHECK(k <= (std::numeric_limits<size_t>::max)() / n,
+                  "gemm_nn_half: B element-count overflow");
+        const size_t b_elems = k * n;
+        GAI_CHECK(b_elems <= (std::numeric_limits<size_t>::max)() / sizeof(float),
+                  "gemm_nn_half: FP32 staging byte-count overflow");
+        std::vector<float> B_f32(b_elems);
+        for (size_t i = 0; i < b_elems; ++i)
+            B_f32[i] = fp16_to_fp32(B[i]);
         gemm(dev, false, false, M, N, K, 1.0f, A, K, B_f32.data(), N, 0.0f, C, N);
         return;
     }
