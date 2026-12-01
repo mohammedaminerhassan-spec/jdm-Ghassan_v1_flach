@@ -850,6 +850,13 @@ The repository includes <code>--bench</code> / profiling-related CLI paths and a
 4. **Do not confuse micro-batch splitting with activation recomputation.** The legacy <code>activation_checkpointing</code> setting currently splits the batch; it does not implement full layer-wise activation checkpoint/recompute.
 5. **Treat memory-plan values as estimates.** Validate peak memory under the actual checkpoint, batch, context, optimizer, precision and device settings.
 6. **Do not assume a universal context length or model size.** <code>max_seq_len</code>, layer count, layer types, vocabulary, Mamba dimensions and MoE dimensions come from the selected config/checkpoint. The default struct value is not a model card.
+7. **True gradient checkpointing is not implemented.** <code>training/grad_checkpoint.cpp</code> contains fail-fast stub entry points. The trainer's legacy <code>activation_checkpointing</code> option only splits batch rows into micro-batches; it does not recompute transformer or Mamba blocks.
+8. **Distributed parallelism is narrower than the folder name suggests.** The model-parallel context rejects tensor-parallel and pipeline-parallel sizes above one. The training distributed path provides data-parallel gradient synchronization. <code>training.ddp_grad_compression=true</code> is rejected during config parsing; do not enable it.
+9. **Checkpoint drift has two modes.** Exact resume rejects compute-affecting recipe differences. Migration/non-strict checkpoint loading may accept numeric recipe drift with a warning; the trainer separately requires the explicit <code>allow_recipe_drift</code> opt-in before proceeding with the corresponding drift.
+10. **GPU sampling has a guarded fast path.** CUDA greedy sampling performs argmax on-device; supported top-k sampling copies only the selected candidates to the host. Other cases use the host sampler and transfer the full logits vector. The fast path is bounded by supported vocabulary/top-k/history limits and falls back when those limits are exceeded.
+11. **GQA backward uses atomic accumulation for shared K/V gradients.** Multiple query heads can contribute to the same KV head, so the CUDA implementation uses atomic adds for correctness. This may create contention; quantify it on target hardware before claiming backward throughput.
+12. **Initialization expects FP32 master weights.** <code>Model::init_weights()</code> intentionally refuses FP16/quantized weight storage rather than silently initializing inference-only representations as trainable masters.
+13. **Some audit notes are not compiler defects.** The <code>device_alloc</code> <code>DType</code> argument is unnamed in the implementation, and the currently unused <code>s_dact</code> argument is explicitly cast to void. Neither is an unsuppressed unused-parameter warning.
 
 These boundaries are intentional. The goal is to document what the source and current tests support, not to turn planned work into a claimed feature.
 
@@ -857,4 +864,4 @@ These boundaries are intentional. The goal is to document what the source and cu
 
 ## License
 
-The project is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+The repository currently contains two license texts: [LICENSE](LICENSE) (Apache License 2.0) and [LICENSE-MIT](LICENSE-MIT) (MIT). The source tree does not state whether these are alternative project-wide licenses or apply to different files/components. Confirm the intended licensing relationship and file scope before making redistribution or relicensing claims.
