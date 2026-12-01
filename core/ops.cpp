@@ -17,6 +17,7 @@ ModelParallelContext& model_parallel_context();
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
