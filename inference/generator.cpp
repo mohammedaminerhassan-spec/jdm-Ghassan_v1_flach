@@ -1192,6 +1192,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
     };
 
     bool saw_fast = false;
+    bool previous_step_used_fast = false;
     std::vector<i32> stops = cfg.stop_tokens;
     if (stops.empty()) stops.push_back(tok_.eos_id());
     for (int step = 0; step < limit; ++step) {
@@ -1222,6 +1223,12 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
                                                  topk_ids_host_.data(), K);
             }
         } else {
+            // A previous fast decode leaves the fresh logits on-device only.
+            // Stage them now when the history grows beyond the fast kernel limit.
+            if (previous_step_used_fast) {
+                device_copy(logits_host_.data(), Device::CPU, logits_dev_.f32(), dev,
+                            sizeof(float) * static_cast<size_t>(V));
+            }
             next = sampler.sample(logits_host_.data(), V, history_);
         }
 
@@ -1246,6 +1253,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
                   "generate: absolute_pos overflow (2B tokens); reset the Generator");
         if (use_fast) decode_step_logits(next, static_cast<int>(absolute_pos_));
         else decode_step(next, static_cast<int>(absolute_pos_));
+        previous_step_used_fast = use_fast;
         ++absolute_pos_;
     }
 
