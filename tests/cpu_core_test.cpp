@@ -4,6 +4,7 @@
 #include "quantization/quantize.h"
 #include "quantization/quant_train.h"
 #include "projector/image_video_loader.h"
+#include "inference/sampler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +75,41 @@ int main() {
                 std::fabs(mm2[i] - rm2[i]) < 1e-7f &&
                 std::fabs(mv2[i] - rv2[i]) < 1e-7f,
                 "multi-tensor AdamW disagrees with scalar update for tensor 2");
+    }
+
+    // Candidate sampling must preserve the CPU path's NaN/+infinity rules.
+    {
+        SamplingConfig sampling;
+        sampling.temperature = 0.0f;
+        sampling.top_k = 0;
+        sampling.top_p = 1.0f;
+        sampling.min_p = 0.0f;
+        sampling.seed = 123;
+        Sampler candidate_sampler(sampling);
+        const float inf_values[] = {
+            std::numeric_limits<float>::infinity(), 1.0f,
+            std::numeric_limits<float>::infinity()
+        };
+        const i32 inf_ids[] = {3, 4, 7};
+        const i32 chosen_inf =
+            candidate_sampler.sample_candidates(inf_values, inf_ids, 3);
+        require(chosen_inf == 3 || chosen_inf == 7,
+                "candidate sampler did not choose among all positive infinities");
+
+        const float nan_values[] = {
+            std::numeric_limits<float>::quiet_NaN(), 2.0f, 1.0f
+        };
+        const i32 finite_ids[] = {5, 6, 8};
+        require(candidate_sampler.sample_candidates(nan_values, finite_ids, 3) == 6,
+                "candidate sampler did not ignore NaN logits");
+        const float invalid_values[] = {
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN()
+        };
+        const i32 invalid_fallback_ids[] = {9, 10};
+        require(candidate_sampler.sample_candidates(invalid_values,
+                                                     invalid_fallback_ids, 2) == 9,
+                "candidate sampler did not handle an all-nonfinite set");
     }
 
     // FP16 B staging in the CPU GEMM fallback must preserve row-major GEMM
