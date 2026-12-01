@@ -344,6 +344,11 @@ int main() {
         writer.add_custom_metadata("test.only_first", static_cast<uint64_t>(17));
         writer.set_tokenizer_tokens(std::vector<std::string>{"<unk>"});
         writer.add_tensor("first.weight", weight, GGMLType::F32);
+        Tensor q4_1_tail({35}, DType::F32, Device::CPU);
+        require(q4_1_tail.defined(), "could not allocate Q4_1 tail-block tensor");
+        for (i64 i = 0; i < q4_1_tail.numel(); ++i)
+            q4_1_tail.f32()[i] = -3.4f + 0.21f * static_cast<float>(i);
+        writer.add_tensor("tail.q4_1", q4_1_tail, GGMLType::Q4_1);
         writer.write();
     }
     {
@@ -360,8 +365,18 @@ int main() {
             "first GGUF open failed");
     require(reused_reader.get_uint("test.only_first", 0) == 17 &&
             reused_reader.has_tokenizer() &&
-            reused_reader.find_tensor("first.weight") != nullptr,
+            reused_reader.find_tensor("first.weight") != nullptr &&
+            reused_reader.find_tensor("tail.q4_1") != nullptr,
             "first GGUF metadata/tensor state was not loaded");
+    Tensor q4_1_tail_back = reused_reader.read_tensor_f32("tail.q4_1");
+    require(q4_1_tail_back.defined() && q4_1_tail_back.numel() == 35,
+            "GGUF Q4_1 partial-block tensor shape was not restored");
+    for (i64 i = 0; i < q4_1_tail_back.numel(); ++i) {
+        const float expected = -3.4f + 0.21f * static_cast<float>(i);
+        require(std::isfinite(q4_1_tail_back.f32()[i]) &&
+                std::fabs(q4_1_tail_back.f32()[i] - expected) < 0.25f,
+                "GGUF Q4_1 partial-block round-trip failed");
+    }
     require(reused_reader.open(second_gguf.string()),
             "reusing GGUFReader for second file failed");
     require(reused_reader.get_uint("test.only_first", 0) == 0 &&
