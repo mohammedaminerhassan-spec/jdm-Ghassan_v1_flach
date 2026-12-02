@@ -3,6 +3,10 @@
 #include "core/device.h"
 #include "core/ops.h"
 
+#if defined(GAI_CUDA) || defined(GAI_NCCL)
+#include <cuda_runtime.h>
+#endif
+
 #ifdef GAI_NCCL
 #include <nccl.h>
 #include <cuda_runtime.h>
@@ -62,6 +66,7 @@ bool ModelParallelContext::init(const ModelParallelConfig& cfg) {
     if (const char* env_rank = std::getenv("RANK")) global_rank = std::atoi(env_rank);
     if (const char* env_ws = std::getenv("WORLD_SIZE")) world_size = std::atoi(env_ws);
     if (const char* env_lr = std::getenv("LOCAL_RANK")) local_rank = std::atoi(env_lr);
+    (void)local_rank;
     
     GAI_CHECK(world_size == cfg.world_size(),
               strfmt("WORLD_SIZE (%d) != tp*pp*dp (%d)", world_size, cfg.world_size()));
@@ -253,6 +258,7 @@ void ModelParallelContext::linear_column(const float* x, const float* w, float* 
 
 void ModelParallelContext::linear_row(const float* x, const float* w, float* y,
                                       int M, int K_per_tp, int N) {
+#if defined(GAI_CUDA) || defined(GAI_NCCL)
     // Y_local = X_local @ W_local^T, then all-reduce
     // X_local: [M, K_per_tp], W_local: [N, K_per_tp], Y_local: [M, N]
     static thread_local float* tp_buffer = nullptr;
@@ -274,6 +280,10 @@ void ModelParallelContext::linear_row(const float* x, const float* w, float* y,
     
     // Copy to output
     cudaMemcpy(y, tp_buffer, need, cudaMemcpyDeviceToDevice);
+#else
+    (void)x; (void)w; (void)y; (void)M; (void)K_per_tp; (void)N;
+    GAI_FAIL("ModelParallelContext::linear_row requires a CUDA build");
+#endif
 }
 
 void ModelParallelContext::tp_all_reduce_sum(float* buffer, size_t numel) {

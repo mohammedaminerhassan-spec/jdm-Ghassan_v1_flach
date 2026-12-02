@@ -218,7 +218,7 @@ file(GLOB_RECURSE GAI_SOURCES CONFIGURE_DEPENDS
      ${CMAKE_SOURCE_DIR}/training/*.cpp
      ${CMAKE_SOURCE_DIR}/inference/*.cpp
      ${CMAKE_SOURCE_DIR}/quantization/*.cpp
-     ${CMAKE_SOURCE_DIR}/projector/*.cpp
+     ${CMAKE_SOURCE_DIR}/native_vision/*.cpp
      ${CMAKE_SOURCE_DIR}/evaluation/*.cpp)
 
 # Backends

@@ -1217,6 +1217,18 @@ ModelConfig GGUFReader::model_config() const {
                                                                static_cast<uint64_t>(c.mamba_chunk_size)));
         c.mamba_conv_bias        = get_bool("ghassan.mamba.conv_bias", c.mamba_conv_bias);
         c.mamba_proj_bias        = get_bool("ghassan.mamba.proj_bias", c.mamba_proj_bias);
+        c.native_vision = get_bool("ghassan.native_vision", false);
+        c.native_thinking = get_bool("ghassan.native_thinking", false);
+        if (c.native_vision) {
+            c.vision_image_size  = static_cast<int>(get_uint("ghassan.vision.image_size",
+                                    static_cast<uint64_t>(c.vision_image_size)));
+            c.vision_patch_size  = static_cast<int>(get_uint("ghassan.vision.patch_size",
+                                    static_cast<uint64_t>(c.vision_patch_size)));
+            c.vision_pool        = static_cast<int>(get_uint("ghassan.vision.pool",
+                                    static_cast<uint64_t>(c.vision_pool)));
+            c.vision_max_frames  = static_cast<int>(get_uint("ghassan.vision.max_frames",
+                                    static_cast<uint64_t>(c.vision_max_frames)));
+        }
         {
             const std::string lt = get_string("ghassan.layer_types", "");
             if (!lt.empty()) {
@@ -1604,6 +1616,10 @@ bool load_model_from_gguf(const std::string& path, Model& model, int quant_kind)
 }
 
 GGMLType gguf_dtype_for(const std::string& name, const ExportProfileGGUF& profile) {
+    if (name.rfind("vision.", 0) == 0) {
+        if (name == "vision.patch_w") return profile.embedding_type;
+        return profile.default_type;
+    }
     if (name.find("norm") != std::string::npos) return profile.norm_type;
     if (name == "tok_embeddings" || name == "lm_head") return profile.embedding_type;
     if (name.find("moe_router") != std::string::npos) return GGMLType::F32;
@@ -1899,6 +1915,20 @@ void export_model_gguf(const std::string& path, Model& model,
     }
     w.add_custom_metadata("ghassan.tokenizer.specials",
                           static_cast<uint64_t>(tok.special_ids().size()));
+
+    if (cfg.native_vision) {
+        w.add_custom_metadata("ghassan.native_vision", true);
+        w.add_custom_metadata("ghassan.vision.image_size",
+                              static_cast<uint64_t>(cfg.vision_image_size));
+        w.add_custom_metadata("ghassan.vision.patch_size",
+                              static_cast<uint64_t>(cfg.vision_patch_size));
+        w.add_custom_metadata("ghassan.vision.pool",
+                              static_cast<uint64_t>(cfg.vision_pool));
+        w.add_custom_metadata("ghassan.vision.max_frames",
+                              static_cast<uint64_t>(cfg.vision_max_frames));
+    }
+    if (cfg.native_thinking)
+        w.add_custom_metadata("ghassan.native_thinking", true);
 
     w.set_quantization_profile(profile.name);
     uint32_t file_type = 1;

@@ -255,6 +255,14 @@ Generator::Generator(Model& model, const Tokenizer& tok, int max_context)
         mamba_states_ready_ = !mamba_states_.empty();
     }
 
+    // Initialize CUDA Graph runner for fast decode (Groq-style)
+    #ifdef GAI_CUDA
+    if (dev == Device::CUDA && cuda::supports_cudagraphs_with_arch()) {
+        cudagraph_ = std::make_unique<cuda::CudaGraphRunner>();
+        log_info("[gen ] CUDA Graph capture enabled for fast decode");
+    }
+    #endif
+
     log_info(strfmt("[gen ] context %d | kv cache %s | device %s%s",
                     max_context_, human_bytes(cache_.bytes()).c_str(), device_name(dev),
                     mamba_states_ready_
@@ -1143,12 +1151,18 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         return true;
     };
 
+    // Native thinking: add the thinking close marker as a stop string.
+    GenerationConfig gen_cfg = cfg;
+    if (gen_cfg.native_thinking) {
+        gen_cfg.stop_strings.push_back("```");
+    }
+
     // Hold the longest suffix that could still become a stop string. This
     // prevents leaking the prefix of a multi-token stop marker to stream users.
     auto process_pending = [&](bool final_flush) -> bool {
         const std::string buffered = pending_text();
         size_t first_stop = std::string::npos;
-        for (const auto& stop : cfg.stop_strings) {
+        for (const auto& stop : gen_cfg.stop_strings) {
             if (stop.empty()) continue;
             const size_t found = buffered.find(stop);
             if (found != std::string::npos &&
@@ -1167,7 +1181,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         }
 
         size_t held_suffix = 0;
-        for (const auto& stop : cfg.stop_strings) {
+        for (const auto& stop : gen_cfg.stop_strings) {
             if (stop.size() < 2) continue;
             size_t candidate = std::min(stop.size() - 1, buffered.size());
             candidate = std::min(candidate, max_stop_len - 1);
@@ -1193,7 +1207,7 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
 
     bool saw_fast = false;
     bool previous_step_used_fast = false;
-    std::vector<i32> stops = cfg.stop_tokens;
+    std::vector<i32> stops = gen_cfg.stop_tokens;
     if (stops.empty()) stops.push_back(tok_.eos_id());
     for (int step = 0; step < limit; ++step) {
         // Re-evaluate against the current history: when repetition_window==0,
@@ -1287,6 +1301,15 @@ std::vector<i32> Generator::generate(const GenerationConfig& cfg, StreamFn on_to
         if (use_fast) decode_step_logits(next, static_cast<int>(absolute_pos_));
         else decode_step(next, static_cast<int>(absolute_pos_));
         previous_step_used_fast = use_fast;
+
+        // CUDA Graph capture for fast decode (Groq-style)
+        // Capture on first step, replay on subsequent steps
+        if (step == 0) {
+            maybe_capture_cudagraph();
+        } else if (cudagraph_ && cudagraph_->is_ready()) {
+            // Try to replay captured graph
+            replay_cudagraph(next, static_cast<int>(absolute_pos_));
+        }
         ++absolute_pos_;
     }
 
@@ -1607,4 +1630,30 @@ double Generator::score_tokens(const std::vector<i32>& tokens, const std::vector
     return n_all > 0 ? sum_all / static_cast<double>(n_all) : 0.0;
 }
 
+// CUDA Graph capture for fast decode (Groq-style)
+#ifndef GAI_CUDA
+void Generator::maybe_capture_cudagraph() {}
+void Generator::replay_cudagraph(i32, int) {}
+#else
+void Generator::maybe_capture_cudagraph() {
+    if (!cudagraph_ || cudagraph_captured_ || !cudagraph_enabled_) return;
+    if (model_.device() != Device::CUDA) return;
+    cudaStream_t stream = nullptr;
+    if (!cudagraph_->begin_capture(stream)) return;
+    cudagraph_captured_ = true;
 }
+
+void Generator::replay_cudagraph(i32 token, int position) {
+    if (!cudagraph_ || !cudagraph_->is_ready()) return;
+    if (model_.device() != Device::CUDA) return;
+    cudaStream_t stream = nullptr;
+    device_copy(tok_dev_.data_ptr(), model_.device(), &token, Device::CPU, sizeof(i32));
+    if (model_.config().position_embedding != 1 && pos_dev_.defined()) {
+        device_copy(pos_dev_.data_ptr(), model_.device(), &position, Device::CPU, sizeof(i32));
+    }
+    cudagraph_->launch(stream);
+    cudaStreamSynchronize(stream);
+}
+#endif
+
+} // namespace gai

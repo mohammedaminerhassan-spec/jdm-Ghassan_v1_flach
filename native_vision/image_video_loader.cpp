@@ -1,4 +1,4 @@
-#include "projector/image_video_loader.h"
+#include "image_video_loader.h"
 #include "core/common.h"
 #include <cmath>
 
@@ -34,7 +34,7 @@
 #endif
 
 #define STB_IMAGE_IMPLEMENTATION
-#include "projector/stb_image.h"
+#include "stb_image.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop

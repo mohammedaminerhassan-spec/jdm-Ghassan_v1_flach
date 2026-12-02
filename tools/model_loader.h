@@ -6,7 +6,6 @@
 #include "inference/chat.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/chat_template.h"
-#include "projector/projector.h"
 #include "tools/cli_common.h"
 
 #include <memory>
@@ -24,7 +23,6 @@ struct LoadedModel {
     std::string             path;
     std::string             arch = "ghassan";
     std::vector<i32>        eos_ids;
-    std::unique_ptr<VisionTower> vision;
 };
 
 LoadedModel load_model(const Args& args);

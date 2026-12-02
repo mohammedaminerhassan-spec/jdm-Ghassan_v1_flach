@@ -500,6 +500,9 @@ ModelConfig ModelConfig::from_config(const Config& c, const std::string& p) {
     m.lora_target_up   = c.get_bool(key("lora_target_up"), m.lora_target_up);
     m.lora_target_down = c.get_bool(key("lora_target_down"), m.lora_target_down);
 
+    m.native_vision   = c.get_bool(key("native_vision"), m.native_vision);
+    m.native_thinking = c.get_bool(key("native_thinking"), m.native_thinking);
+
     m.validate();
     return m;
 }
@@ -913,6 +916,17 @@ Model::~Model() {
 Model::Model(ModelConfig cfg, Device dev, bool fp16_weights, int quant_kind)
     : cfg_(std::move(cfg)), device_(dev) {
     cfg_.validate();
+    if (cfg_.native_vision) {
+        GAI_CHECK(cfg_.vision_image_size > 0 && cfg_.vision_patch_size > 0 &&
+                  cfg_.vision_image_size % cfg_.vision_patch_size == 0,
+                  "native vision: image_size must be a positive multiple of patch_size");
+        const int sps = cfg_.vision_patches_per_side();
+        GAI_CHECK(cfg_.vision_pool >= 0 &&
+                  (cfg_.vision_pool == 0 || sps % cfg_.vision_pool == 0),
+                  "native vision: patches_per_side must be divisible by vision_pool");
+        GAI_CHECK(cfg_.vision_max_frames > 0,
+                  "native vision: vision_max_frames must be positive");
+    }
     GAI_CHECK(!(fp16_weights && quant_kind >= 0),
               "fp16 weight storage and native quantized storage are mutually exclusive");
     weight_f16_ = fp16_weights;
@@ -952,6 +966,13 @@ Model::Model(ModelConfig cfg, Device dev, bool fp16_weights, int quant_kind)
     const i64 ne  = cfg_.num_experts;
 
     alloc_param(tok_emb_, "tok_embeddings", {V, d}, false);
+    if (cfg_.native_vision) {
+        const i64 pd = cfg_.vision_patch_dim();
+        const i64 P  = static_cast<i64>(cfg_.vision_patches_per_side()) *
+                       cfg_.vision_patches_per_side();
+        alloc_param(vision_patch_w_, "vision.patch_w", {d, pd}, true);
+        alloc_param(vision_pos_,     "vision.pos",     {P, d},  false);
+    }
 
     layers_.resize(static_cast<size_t>(cfg_.num_layers));
     for (int i = 0; i < cfg_.num_layers; ++i) {
@@ -1445,6 +1466,10 @@ void Model::init_weights(u64 seed) {
     fill_normal(tok_emb_, std_base);
     if (!cfg_.tie_embeddings) fill_normal(lm_head_, std_base);
     fill_ones(final_norm_);
+    if (cfg_.native_vision) {
+        fill_normal(vision_patch_w_, std_base);
+        fill_normal(vision_pos_, std_base * 0.1f);
+    }
 
     for (auto& L : layers_) {
         fill_ones(L.attn_norm);
@@ -2916,6 +2941,108 @@ static DType dtype_from_code(u32 c) {
         case 4u: return DType::Q4_1;
         default: return DType::F32;
     }
+}
+
+// ── Native vision ─────────────────────────────────────────────────────────────
+// The pixel->embedding map is a parameter of THIS model. It is learned from
+// scratch together with the language model; there is no external projector,
+// no mmproj and no pretrained vision encoder involved.
+Tensor Model::embed_visual(const float* pixels_chw, VisualAct* saved) {
+    GAI_CHECK(cfg_.native_vision && pixels_chw != nullptr,
+              "embed_visual: native vision disabled or null pixels");
+    const Device dev = device_;
+    const int P  = cfg_.vision_patches_per_side() * cfg_.vision_patches_per_side();
+    const int pd = cfg_.vision_patch_dim();
+    const int d  = cfg_.hidden_size;
+    const float* pix = pixels_chw;
+
+    Tensor patches = Tensor::empty({static_cast<i64>(P), static_cast<i64>(pd)},
+                                   DType::F32, dev);
+    ops::vit_extract_patches(dev, pix, patches.f32(), cfg_.vision_image_size,
+                             cfg_.vision_patch_size, 3);
+
+    Tensor proj = Tensor::empty({static_cast<i64>(P), static_cast<i64>(d)},
+                                DType::F32, dev);
+    linear_param(dev, vision_patch_w_.w, patches.f32(), proj.f32(), P, pd, d);
+    ops::add_inplace(dev, proj.f32(), vision_pos_.w.f32(), static_cast<i64>(P) * d);
+
+    const int Pout = cfg_.vision_tokens_per_frame();
+    Tensor out;
+    if (Pout == P) {
+        out = proj;
+    } else {
+        out = Tensor::empty({static_cast<i64>(Pout), static_cast<i64>(d)},
+                            DType::F32, dev);
+        ops::vit_spatial_pool_2x2(dev, proj.f32(), out.f32(),
+                                  cfg_.vision_patches_per_side(), d);
+    }
+    if (saved) {
+        saved->patches = patches;
+        saved->n_tokens = Pout;
+    }
+    return out;
+}
+
+Tensor Model::embed_visual_video(const std::vector<const float*>& frames_chw,
+                                 std::vector<VisualAct>* saved) {
+    GAI_CHECK(!frames_chw.empty(), "embed_visual_video: no frames");
+    GAI_CHECK(frames_chw.size() <= static_cast<size_t>(cfg_.vision_max_frames),
+              "embed_visual_video: frame count exceeds vision_max_frames");
+    const int F = static_cast<int>(frames_chw.size());
+    const int T = cfg_.vision_tokens_per_frame();
+    const int d = cfg_.hidden_size;
+    Tensor out = Tensor::empty({static_cast<i64>(F) * T, static_cast<i64>(d)},
+                               DType::F32, device_);
+    for (int f = 0; f < F; ++f) {
+        VisualAct a;
+        Tensor frame = embed_visual(frames_chw[static_cast<size_t>(f)], &a);
+        GAI_CHECK(frame.numel() == static_cast<i64>(T) * d,
+                  "embed_visual_video: frame token count drift");
+        device_copy(out.f32() + static_cast<size_t>(f) * T * d, device_,
+                    frame.f32(), device_, static_cast<size_t>(T) * d * sizeof(float));
+        if (saved) saved->push_back(std::move(a));
+    }
+    return out;
+}
+
+void Model::visual_backward(const VisualAct& saved, const float* d_out) {
+    GAI_CHECK(saved.patches.defined() && d_out != nullptr,
+              "visual_backward: missing saved patches or gradient");
+    const Device dev = device_;
+    const int P  = cfg_.vision_patches_per_side() * cfg_.vision_patches_per_side();
+    const int pd = cfg_.vision_patch_dim();
+    const int d  = cfg_.hidden_size;
+    GAI_CHECK(saved.n_tokens == P,
+              "visual_backward: pooling is not implemented in backward (use vision_pool=0)");
+
+    Tensor d_proj = Tensor::empty({static_cast<i64>(P), static_cast<i64>(d)},
+                                  DType::F32, dev);
+    device_copy(d_proj.f32(), dev, d_out, dev,
+                static_cast<size_t>(P) * d * sizeof(float));
+
+    if (!vision_pos_.frozen) {
+        if (!vision_pos_.g.defined())
+            vision_pos_.g = Tensor::zeros(vision_pos_.shape, DType::F32, dev);
+        ops::add_inplace(dev, vision_pos_.g.f32(), d_proj.f32(),
+                         static_cast<i64>(P) * d);
+    }
+    if (!vision_patch_w_.frozen) {
+        if (!vision_patch_w_.g.defined())
+            vision_patch_w_.g = Tensor::zeros(vision_patch_w_.shape, DType::F32, dev);
+        GAI_CHECK(vision_patch_w_.w.dtype() == DType::F32,
+                  "visual_backward: native vision weights must be fp32 while training");
+        ops::linear_backward(dev, saved.patches.f32(), vision_patch_w_.w.f32(),
+                             d_proj.f32(), nullptr, vision_patch_w_.g.f32(), P, pd, d);
+    }
+}
+
+std::vector<Parameter*> Model::vision_params() {
+    std::vector<Parameter*> out;
+    if (cfg_.native_vision) {
+        out.push_back(&vision_patch_w_);
+        out.push_back(&vision_pos_);
+    }
+    return out;
 }
 
 void Model::save_raw(const std::string& path) const {

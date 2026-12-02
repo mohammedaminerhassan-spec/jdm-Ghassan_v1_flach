@@ -319,13 +319,6 @@ LoadedModel load_model(const Args& args) {
             log_info(strfmt("[prec] persistent fp16 inference cache: %s",
                             human_bytes(lm.model->fp16_weight_cache_bytes()).c_str()));
         }
-        if (args.has("mmproj")) {
-            lm.vision = load_vision_from_gguf(args.str("mmproj"), dev);
-            if (lm.vision) log_info("[load] multimodal vision projector loaded from: " + args.str("mmproj"));
-        } else {
-            lm.vision = load_vision_from_gguf(path, dev);
-            if (lm.vision) log_info("[load] multimodal vision projector loaded from model GGUF");
-        }
         log_info(strfmt("[load] %s  (%s, %s profile) in %s on %s",
                         path.c_str(), human_bytes(lm.file_bytes).c_str(), lm.quant.c_str(),
                         human_duration(t.seconds()).c_str(), device_name(dev)));
@@ -372,11 +365,6 @@ LoadedModel load_model(const Args& args) {
             log_info(strfmt("[prec] persistent fp16 inference cache: %s",
                             human_bytes(lm.model->fp16_weight_cache_bytes()).c_str()));
         }
-        if (args.has("mmproj")) {
-            lm.vision = load_vision_from_gguf(args.str("mmproj"), dev);
-            if (lm.vision) log_info("[load] multimodal vision projector loaded from: " + args.str("mmproj"));
-        } else {
-        }
         log_info(strfmt("[load] %s  (%s, safetensors) in %s on %s",
                         path.c_str(), human_bytes(lm.file_bytes).c_str(),
                         human_duration(t.seconds()).c_str(), device_name(dev)));
@@ -404,6 +392,7 @@ GenerationConfig make_gen_config(const Args& a) {
     g.sampling.seed = a.num_u64("seed", 0);
     g.sampling.greedy = a.flag("greedy", false);
     g.sampling.gpu_fast_sample = !a.flag("no-fast-sample", false);
+    g.native_thinking = a.flag("native-thinking", false);
     const SamplingConfig& s = g.sampling;
     GAI_CHECK(std::isfinite(s.temperature) && s.temperature >= 0.0f && s.temperature <= 5.0f,
               "--temp must be in [0,5]");

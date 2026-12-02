@@ -1,7 +1,6 @@
 #pragma once
 
 #include "model/model.h"
-#include "projector/projector.h"
 #include "tokenizer/tokenizer.h"
 #include "training/optimizer.h"
 
@@ -15,11 +14,11 @@ struct VisionSample {
     std::string video_path;
     std::string prompt;
     std::string response;
+    std::string thinking;
 };
 
 struct VisionTrainConfig {
     std::string jsonl_path;
-    std::string save_mmproj;
     int   max_steps   = 100;
     int   seq_len     = 512;
     int   max_frames  = 8;
@@ -40,9 +39,10 @@ struct VisionTrainStats {
 
 std::vector<VisionSample> load_vision_jsonl(const std::string& path);
 
-VisionTrainStats run_vision_training(Model& model,
-                                     VisionTower& vision,
-                                     const Tokenizer& tok,
-                                     const VisionTrainConfig& cfg);
+// Native vision: the pixel->embedding layer lives inside Model and is trained
+// together with the language model. No VisionTower / mmproj is involved.
+VisionTrainStats run_native_vision_training(Model& model,
+                                             const Tokenizer& tok,
+                                             const VisionTrainConfig& cfg);
 
 }

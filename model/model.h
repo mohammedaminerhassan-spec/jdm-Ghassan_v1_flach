@@ -84,6 +84,18 @@ struct ModelConfig {
 
     int head_dim_override = 0;
 
+    // Native vision: pixel->embedding is learned INSIDE the model.
+    // No external VisionTower, no mmproj, no pretrained encoder.
+    bool  native_vision     = false;
+    int   vision_image_size = 224;
+    int   vision_patch_size = 16;
+    int   vision_pool       = 0;   // 0 = keep all patch tokens (recommended)
+    int   vision_max_frames = 8;
+
+    // Native thinking: the model learns to emit its own <thinking>...</thinking>
+    // reasoning block before the final answer, inside the same forward pass.
+    bool  native_thinking   = false;
+
     // Architecture selection: ArchQwen (standard transformer) or ArchGranite (hybrid Mamba-2)
     enum Arch : u8 { ArchQwen = 0, ArchGranite = 1 } arch = ArchQwen;
 
@@ -104,6 +116,14 @@ struct ModelConfig {
     }
     int kv_dim()   const { return num_kv_heads * head_dim(); }
     int q_dim()    const { return num_heads * head_dim(); }
+
+    int vision_patches_per_side() const { return vision_image_size / vision_patch_size; }
+    int vision_patch_dim()        const { return vision_patch_size * vision_patch_size * 3; }
+    int vision_tokens_per_frame() const {
+        const int s = vision_patches_per_side();
+        return (vision_pool > 0) ? (s / vision_pool) * (s / vision_pool) : s * s;
+    }
+    bool vision_has_pooling() const { return vision_pool > 0; }
 
     void validate() const;
     static ModelConfig from_config(const Config& c, const std::string& prefix = "model");
@@ -273,6 +293,13 @@ struct Activations {
     size_t bytes = 0;
 };
 
+// Saved tensors for the native vision input backward pass. One image at a time
+// is supported (the trainer feeds a single sample per step).
+struct VisualAct {
+    Tensor patches;   // [P, patch_dim] in CHW order
+    int n_tokens = 0; // tokens produced per frame after pooling
+};
+
 class Model {
 public:
     explicit Model(ModelConfig cfg, Device dev = Device::CPU, bool fp16_weights = false,
@@ -410,6 +437,14 @@ public:
     Parameter& lm_head()        { return cfg_.tie_embeddings ? tok_emb_ : lm_head_; }
     const Parameter& lm_head() const { return cfg_.tie_embeddings ? tok_emb_ : lm_head_; }
 
+    // Native vision (learned inside the model, no external projector/mmproj).
+    Tensor embed_visual(const float* pixels_chw, VisualAct* saved = nullptr);
+    Tensor embed_visual_video(const std::vector<const float*>& frames_chw,
+                              std::vector<VisualAct>* saved = nullptr);
+    void visual_backward(const VisualAct& saved, const float* d_out);
+    std::vector<Parameter*> vision_params();
+    bool has_native_vision() const { return cfg_.native_vision; }
+
 private:
     void alloc_param(Parameter& p, const std::string& name, std::vector<i64> shape, bool decay);
     DType storage_dtype_for(const std::string& name) const;
@@ -456,6 +491,8 @@ private:
     Parameter                tok_emb_;
     Parameter                lm_head_;
     Parameter                final_norm_;
+    Parameter                vision_patch_w_;
+    Parameter                vision_pos_;
     std::vector<LayerParams> layers_;
     std::vector<Parameter*>  params_;
     

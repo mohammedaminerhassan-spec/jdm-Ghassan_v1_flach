@@ -5,6 +5,7 @@
 #include "tokenizer/chat_template.h"
 #include "inference/kv_cache.h"
 #include "inference/sampler.h"
+#include "cuda/cuda_graphs.cuh"
 #include <functional>
 
 namespace gai {
@@ -15,6 +16,7 @@ struct GenerationConfig {
     std::vector<i32>         stop_tokens;
     std::vector<std::string> stop_strings;
     bool echo_prompt = false;
+    bool native_thinking = false;
     SamplingConfig sampling{};
 };
 
@@ -152,6 +154,19 @@ private:
     std::vector<float> logits_host_;
     std::vector<i32>   history_;
     GenerationStats    stats_;
+
+    // CUDA Graph capture for fast decode (Groq-style)
+    #ifdef GAI_CUDA
+    std::unique_ptr<cuda::CudaGraphRunner> cudagraph_;
+    #else
+    struct CudaGraphRunnerStub { bool is_ready() const { return false; } };
+    std::unique_ptr<CudaGraphRunnerStub> cudagraph_;
+    #endif
+    bool cudagraph_captured_ = false;
+    bool cudagraph_enabled_ = true;
+
+    void maybe_capture_cudagraph();
+    void replay_cudagraph(i32 token, int position);
 };
 
 }

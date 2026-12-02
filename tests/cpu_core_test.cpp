@@ -3,7 +3,7 @@
 #include "format/gguf_codec.h"
 #include "quantization/quantize.h"
 #include "quantization/quant_train.h"
-#include "projector/image_video_loader.h"
+#include "native_vision/image_video_loader.h"
 #include "inference/sampler.h"
 
 #include <algorithm>

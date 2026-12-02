@@ -1,5 +1,6 @@
 #include "tools/cli_common.h"
 #include "tools/model_loader.h"
+#include "model/model.h"
 #include "core/device.h"
 #include "core/ops.h"
 #include "format/gguf_codec.h"
@@ -9,6 +10,7 @@
 #include "evaluation/perplexity.h"
 #include "quantization/quantize.h"
 #include "training/checkpoint.h"
+#include "native_vision/image_video_loader.h"
 
 #include <iostream>
 #include <fstream>
@@ -158,21 +160,38 @@ static int cmd_generate(const Args& args) {
 
     std::string out;
     std::vector<float> visual_embeds;
+    int num_vis = 0;
+    const bool has_native_vision = lm.model->has_native_vision();
+
     if (args.has("image")) {
-        GAI_CHECK(lm.vision != nullptr, "Multimodal generation with --image requires a vision projector (pass --mmproj <path> or use GGUF with vision weights)");
         const std::string img_path = args.str("image");
-        log_info("[vision] encoding image: " + img_path);
-        GAI_CHECK(lm.vision->encode_image_file(img_path, visual_embeds), "failed to decode image: " + img_path);
-        log_info(strfmt("[vision] generated %zu visual tokens", visual_embeds.size() / lm.vision->config().out_dim));
+        log_info("[native-vision] encoding image: " + img_path);
+        GAI_CHECK(has_native_vision, "--image requires native_vision=true in the model");
+        ImageBuffer img = load_image_any(img_path, lm.model->config().vision_image_size,
+                                         lm.model->config().vision_image_size);
+        GAI_CHECK(img.valid, "failed to decode image: " + img_path);
+        VisualAct a;
+        Tensor vis = lm.model->embed_visual(img.chw_data.data(), &a);
+        num_vis = static_cast<int>(vis.numel()) / lm.model->config().hidden_size;
+        visual_embeds.assign(vis.f32(), vis.f32() + vis.numel());
+        log_info(strfmt("[native-vision] generated %d visual tokens", num_vis));
     } else if (args.has("video")) {
-        GAI_CHECK(lm.vision != nullptr, "Multimodal generation with --video requires a vision projector (pass --mmproj <path> or use GGUF with vision weights)");
         const std::string vid_path = args.str("video");
         const int frames = args.num_int("frames", 16);
-        log_info(strfmt("[vision] encoding video (%d frames): %s", frames, vid_path.c_str()));
-        GAI_CHECK(lm.vision->encode_video_file(vid_path, frames, visual_embeds), "failed to decode video: " + vid_path);
-        log_info(strfmt("[vision] generated %zu visual tokens", visual_embeds.size() / lm.vision->config().out_dim));
+        log_info(strfmt("[native-vision] encoding video (%d frames): %s", frames, vid_path.c_str()));
+        GAI_CHECK(has_native_vision, "--video requires native_vision=true in the model");
+        VideoBuffer vid = load_video_any(vid_path, frames, lm.model->config().vision_image_size,
+                                         lm.model->config().vision_image_size);
+        GAI_CHECK(vid.valid && !vid.frames.empty(), "failed to decode video: " + vid_path);
+        std::vector<const float*> ptrs;
+        ptrs.reserve(vid.frames.size());
+        for (const auto& fr : vid.frames) ptrs.push_back(fr.data());
+        std::vector<VisualAct> saved;
+        Tensor vis = lm.model->embed_visual_video(ptrs, &saved);
+        num_vis = static_cast<int>(vis.numel()) / lm.model->config().hidden_size;
+        visual_embeds.assign(vis.f32(), vis.f32() + vis.numel());
+        log_info(strfmt("[native-vision] generated %d visual tokens from %zu frames", num_vis, vid.frames.size()));
     }
-    const int num_vis = lm.vision ? static_cast<int>(visual_embeds.size() / lm.vision->config().out_dim) : 0;
 
     const int top_n = args.num_int("top", 0);
     std::function<void()> probe;
@@ -778,7 +797,7 @@ static int cmd_logits(const Args& args) {
 int main(int argc, char** argv) {
     enable_utf8_console();
     Args args(argc, argv);
-    args.reject_unknown({"model","tokenizer","device","ctx","prompt","prompt-tokens","text","ids","out","seed","temp","top-k","top-p","min-p","repeat","repeat-window","frequency-penalty","presence-penalty","greedy","no-fast-sample","no-fp16-cache","no-repeat-ngram","no-stream","max-tokens","system","thinking","raw","role-tag","chatml","ghassan-thinking","print-ids","batch-size","batch","profile","perplexity","tokenize","tokenizer-info","logits","generate","chat","version","info","config-only","dtype","weight-f16","weight-q4","gemm-fp16","fused-q4","mmap","tensors","export","quantize","shards","checkpoint","description","compat","format","model-name","tokens","prefix","stats","steps","bench","chat-text","rope-scale","yarn-mscale","dump-prompt","verbose","image","video","frames","mmproj","top","threads","seq-len","batches","pack","json","team","author","no-vram-check","cuda-graph"});
+    args.reject_unknown({"model","tokenizer","device","ctx","prompt","prompt-tokens","text","ids","out","seed","temp","top-k","top-p","min-p","repeat","repeat-window","frequency-penalty","presence-penalty","greedy","no-fast-sample","no-fp16-cache","no-repeat-ngram","no-stream","max-tokens","system","thinking","native-thinking","raw","role-tag","chatml","ghassan-thinking","print-ids","batch-size","batch","profile","perplexity","tokenize","tokenizer-info","logits","generate","chat","version","info","config-only","dtype","weight-f16","weight-q4","gemm-fp16","fused-q4","mmap","tensors","export","quantize","shards","checkpoint","description","compat","format","model-name","tokens","prefix","stats","steps","bench","chat-text","rope-scale","yarn-mscale","dump-prompt","verbose","image","video","frames","mmproj","top","threads","seq-len","batches","pack","json","team","author","no-vram-check","cuda-graph"});
     apply_common_flags(args);
 
     std::string cmd = args.command();

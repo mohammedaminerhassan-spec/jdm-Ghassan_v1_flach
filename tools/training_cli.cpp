@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     std::set_terminate(gai_verbose_terminate);
     enable_utf8_console();
     Args args(argc, argv);
-    args.reject_unknown({"config","config-from","model","tokenizer","device","seed","batch-size","seq-len","grad-accum","max-steps","lr","warmup","optimizer","scheduler","save-every","eval-every","log-every","strict-config","strict-args","verbose","dry-run","max-vram-mb","output-budget-mb","gemm-fp16","weight-f16","weight-q4","ce-chunks","ckpt-segments","lora-rank","lora-alpha","resume","resume-mode","checkpoint-dir","train-prefix","export","export-format","export-profile","export-dtype","model-name","thinking","build-shards","shard-prefix","shard-tokens","allow-recipe-drift","threads","dryrun","data","data-dir","val-prefix","shard-prefix","precision","freeze-embeddings","tie-embeddings","low-mem","no-eval","vision-data","mmproj","save-mmproj","vision-lr","max-frames","freeze-llm","compat","vocab","layers","hidden","heads","kv-heads"});
+    args.reject_unknown({"config","config-from","model","tokenizer","device","seed","batch-size","seq-len","grad-accum","max-steps","lr","warmup","optimizer","scheduler","save-every","eval-every","log-every","strict-config","strict-args","verbose","dry-run","max-vram-mb","output-budget-mb","gemm-fp16","weight-f16","weight-q4","ce-chunks","ckpt-segments","lora-rank","lora-alpha","resume","resume-mode","checkpoint-dir","train-prefix","export","export-format","export-profile","export-dtype","model-name","thinking","build-shards","shard-prefix","shard-tokens","allow-recipe-drift","threads","dryrun","data","data-dir","val-prefix","shard-prefix","precision","freeze-embeddings","tie-embeddings","low-mem","no-eval","vision-data","native-vision-data","vision-image-size","vision-patch-size","vision-pool","mmproj","save-mmproj","vision-lr","max-frames","freeze-llm","compat","vocab","layers","hidden","heads","kv-heads"});
     apply_common_flags(args);
     if (args.flag("help")) { usage(); return 0; }
 
@@ -592,49 +592,50 @@ print_device_report();
         model.enable_grad(true);
 
         i64 trained_steps = 0;
-        if (args.has("vision-data")) {
-            const std::string mmproj_path = args.has("mmproj")
-                ? args.str("mmproj")
-                : (gguf ? gguf->path() : std::string());
-            GAI_CHECK(!mmproj_path.empty(),
-                      "--vision-data requires --mmproj <vision.gguf> or a multimodal GGUF --model");
-            auto vt = load_vision_from_gguf(mmproj_path, model.device());
-            GAI_CHECK(vt != nullptr && vt->valid(),
-                      "failed to load VisionTower from: " + mmproj_path);
+        if (args.has("native-vision-data")) {
+            mcfg.native_vision = true;
+            if (args.has("vision-image-size"))
+                mcfg.vision_image_size = args.num_int("vision-image-size");
+            if (args.has("vision-patch-size"))
+                mcfg.vision_patch_size = args.num_int("vision-patch-size");
+            if (args.has("vision-pool"))
+                mcfg.vision_pool = args.num_int("vision-pool");
+            log_info(strfmt("[native-vision] pixel->embedding layer lives inside the model "
+                            "(image=%d patch=%d tokens/frame=%d)",
+                            mcfg.vision_image_size, mcfg.vision_patch_size,
+                            mcfg.vision_tokens_per_frame()));
 
             Tokenizer vtok;
             if (!have_hf_tok) {
                 GAI_CHECK(!tok_path.empty(),
-                          "--vision-data requires --tokenizer <hf-dir|tokenizer.json>");
+                          "--native-vision-data requires --tokenizer <hf-dir|tokenizer.json>");
                 std::vector<i32> v_ids;
                 GAI_CHECK(load_tokenizer_auto(tok_path, vtok, v_ids),
-                          "cannot load tokenizer for vision training: " + tok_path);
+                          "cannot load tokenizer for native vision training: " + tok_path);
             }
             const Tokenizer& effective_vtok = have_hf_tok ? hf_tok : vtok;
 
             VisionTrainConfig vcfg;
-            vcfg.jsonl_path   = args.str("vision-data");
-            vcfg.save_mmproj  = args.str("save-mmproj", "");
+            vcfg.jsonl_path   = args.str("native-vision-data");
             vcfg.max_steps    = static_cast<int>(tcfg.max_steps);
             vcfg.seq_len      = tcfg.seq_len;
             vcfg.max_frames   = args.has("max-frames") ? args.num_int("max-frames") : 8;
             vcfg.log_every    = tcfg.log_every;
             vcfg.save_every   = tcfg.save_every;
             vcfg.vision_lr    = args.has("vision-lr")
-                                    ? static_cast<float>(args.real("vision-lr"))
-                                    : 1e-4f;
+                                    ? static_cast<float>(args.real("vision-lr")) : 1e-4f;
             vcfg.llm_lr       = tcfg.learning_rate;
             vcfg.weight_decay = tcfg.weight_decay;
             vcfg.train_llm    = !args.flag("freeze-llm", false);
             vcfg.seed         = tcfg.seed;
 
             try {
-                VisionTrainStats vst = run_vision_training(model, *vt, effective_vtok, vcfg);
+                VisionTrainStats vst = run_native_vision_training(model, effective_vtok, vcfg);
                 trained_steps = vst.steps_done;
-                log_info(strfmt("[vision-train] done: %d steps | loss %.4f -> %.4f",
+                log_info(strfmt("[native-vision] done: %d steps | loss %.4f -> %.4f",
                                 vst.steps_done, vst.first_loss, vst.last_loss));
             } catch (const std::exception& e) {
-                log_error(std::string("vision training aborted: ") + e.what());
+                log_error(std::string("native vision training aborted: ") + e.what());
                 return 1;
             }
         } else {
