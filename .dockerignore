@@ -1,15 +1,29 @@
-.git
-.github
-build
-build_*
-*.gbin
-*.gguf
-*.bin
-*.ckpt
-*.safetensors
-*.log
-data_prepared
-checkpoints
-tmp
-Testing
+# Docker build context exclusions for Ghassan v1 Flash VL
+
+# Audit reports (large markdown files)
 AUDIT_*.md
+
+# Build artifacts
+build/
+*.profraw
+*.gcno
+*.gcda
+
+# IDE and editor temp files
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+
+# OS specific
+.DS_Store
+Thumbs.db
+
+# Test output
+Testing/
+Testfile
+
+# CMake cache
+CMakeCache.txt
