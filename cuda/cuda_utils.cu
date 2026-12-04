@@ -221,6 +221,17 @@ void shutdown() {
     g_initialized = false;
 }
 
+namespace {
+struct ThreadLocalCleanup {
+    ~ThreadLocalCleanup() {
+        // Called automatically when the thread exits
+        thread_cleanup();
+    }
+};
+// One instance per thread ensures cleanup on thread exit
+thread_local ThreadLocalCleanup g_thread_local_cleanup;
+} // namespace
+
 void thread_cleanup() {
     // Call all thread-local cleanup functions
     cuda_ops::phase_shutdown();

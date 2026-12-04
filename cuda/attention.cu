@@ -19,6 +19,8 @@ namespace cuda_ops {
 #define CU_CHECK2(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) \
     GAI_FAIL(std::string("CUDA ") + #x + ": " + cudaGetErrorString(_e)); } while (0)
 
+static std::atomic<bool> g_bf16_warned{false};
+
 static constexpr int WARP_A = 32;
 static constexpr int MAX_HD  = 128;
 
@@ -28,9 +30,11 @@ static constexpr int MAX_HD  = 128;
 static constexpr int FLASH_Q_TILE = 16;
 static constexpr int FLASH_THREADS = FLASH_Q_TILE * WARP_A;
 
-// Keep the conservative decode block until per-device benchmarks justify retuning it.
+// 1-pass FlashDecoding: 4 warps per head process strided KV positions with
+// online softmax in registers and combine in shared memory (zero global scratch).
 static constexpr int DECODE_BLOCK = 128;
-static constexpr size_t DECODE_SHMEM_FLOATS = 40;
+static constexpr int DECODE_WARPS = DECODE_BLOCK / WARP_A;
+static constexpr size_t DECODE_SHMEM_FLOATS = DECODE_WARPS * (2 + MAX_HD);
 
 static thread_local __half* g_attn_mir = nullptr;
 static thread_local size_t  g_attn_mir_cap = 0;
@@ -72,27 +76,27 @@ static void** attn_ptr_buf(int slot, size_t n) {
 
 static void attn_pool_ensure(size_t mir_elems, size_t exp_elems, size_t ds_elems) {
     if (mir_elems > g_attn_mir_cap) {
-        if (g_attn_mir) CU_CHECK2(cudaFree(g_attn_mir));
-        g_attn_mir = nullptr;
-        g_attn_mir_cap = 0;
         const size_t want = attn_pool_capacity(mir_elems, sizeof(__half));
-        CU_CHECK2(cudaMalloc(&g_attn_mir, sizeof(__half) * want));
+        __half* fresh = nullptr;
+        CU_CHECK2(cudaMalloc(&fresh, sizeof(__half) * want));
+        if (g_attn_mir) CU_CHECK2(cudaFree(g_attn_mir));
+        g_attn_mir = fresh;
         g_attn_mir_cap = want;
     }
     if (exp_elems > g_attn_exp_cap) {
-        if (g_attn_exp) CU_CHECK2(cudaFree(g_attn_exp));
-        g_attn_exp = nullptr;
-        g_attn_exp_cap = 0;
         const size_t want = attn_pool_capacity(exp_elems, sizeof(float));
-        CU_CHECK2(cudaMalloc(&g_attn_exp, sizeof(float) * want));
+        float* fresh = nullptr;
+        CU_CHECK2(cudaMalloc(&fresh, sizeof(float) * want));
+        if (g_attn_exp) CU_CHECK2(cudaFree(g_attn_exp));
+        g_attn_exp = fresh;
         g_attn_exp_cap = want;
     }
     if (ds_elems > g_attn_dsb_cap) {
-        if (g_attn_dsb) CU_CHECK2(cudaFree(g_attn_dsb));
-        g_attn_dsb = nullptr;
-        g_attn_dsb_cap = 0;
         const size_t want = attn_pool_capacity(ds_elems, sizeof(float));
-        CU_CHECK2(cudaMalloc(&g_attn_dsb, sizeof(float) * want));
+        float* fresh = nullptr;
+        CU_CHECK2(cudaMalloc(&fresh, sizeof(float) * want));
+        if (g_attn_dsb) CU_CHECK2(cudaFree(g_attn_dsb));
+        g_attn_dsb = fresh;
         g_attn_dsb_cap = want;
     }
 }
@@ -149,9 +153,7 @@ static void attn_sbgemm(bool ta, bool tb, int M, int N, int K,
         return;
     }
     if (ops::gemm_bf16_enabled()) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        if (!g_bf16_warned.exchange(true)) {
             fprintf(stderr, "[attn] bf16 GEMM requested: attention GEMM path uses fp32 "
                             "instead (T4 has no BF16 tensor cores)\n");
         }
@@ -781,71 +783,120 @@ __device__ __forceinline__ size_t decode_ring_slot(int j, int pinned_prefix,
     return (size_t)pinned_prefix + (size_t)((ring_start + (j - pinned_prefix)) % cap);
 }
 
+template <bool KV_FP16, typename KV_T>
+__device__ __forceinline__ void k_attn_decode_ring_impl(
+        const float* __restrict__ q,
+        const KV_T* __restrict__ kc,
+        const KV_T* __restrict__ vc,
+        float* __restrict__ out,
+        int H, int KV, int hd, int cur_len, int ring_start,
+        int pinned_prefix, int ring_capacity, float scale, int j0) {
+    extern __shared__ float sm[];
+    const int h = blockIdx.x;
+    const int group = H / KV;
+    const int kvh = h / group;
+    const int wid = threadIdx.x / WARP_A;
+    const int lane = threadIdx.x & (WARP_A - 1);
+
+    const float* qh = q + static_cast<size_t>(h) * hd;
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * WARP_A;
+        if (d < hd) qv[i] = qh[d];
+    }
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+
+    for (int j = j0 + wid; j < cur_len; j += DECODE_WARPS) {
+        const size_t slot = decode_ring_slot(j, pinned_prefix, ring_start, ring_capacity);
+        const size_t kv_off = (slot * static_cast<size_t>(KV) + kvh) * hd;
+        const KV_T* kh = kc + kv_off;
+        const KV_T* vh = vc + kv_off;
+
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * WARP_A;
+            if (d < hd) {
+                const float kv = KV_FP16 ? __half2float(reinterpret_cast<const __half*>(kh)[d])
+                                         : reinterpret_cast<const float*>(kh)[d];
+                dot = fmaf(qv[i], kv, dot);
+            }
+        }
+        #pragma unroll
+        for (int o = WARP_A / 2; o > 0; o >>= 1)
+            dot += __shfl_down_sync(0xffffffffu, dot, o);
+        const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        const float next_m = fmaxf(m_w, score);
+        const float alpha = (l_w > 0.0f) ? __expf(m_w - next_m) : 0.0f;
+        const float beta = __expf(score - next_m);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * WARP_A;
+            if (d < hd) {
+                const float vv = KV_FP16 ? __half2float(reinterpret_cast<const __half*>(vh)[d])
+                                         : reinterpret_cast<const float*>(vh)[d];
+                ov[i] = ov[i] * alpha + beta * vv;
+            }
+        }
+        l_w = l_w * alpha + beta;
+        m_w = next_m;
+    }
+
+    float* sm_m = sm;
+    float* sm_l = sm + DECODE_WARPS;
+    float* sm_o = sm + 2 * DECODE_WARPS;
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane + i * WARP_A;
+        if (d < hd) sm_o[wid * MAX_HD + d] = ov[i];
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float global_m = -INFINITY;
+        for (int w = 0; w < DECODE_WARPS; ++w) {
+            if (sm_l[w] > 0.0f) global_m = fmaxf(global_m, sm_m[w]);
+        }
+        float total_l = 0.0f;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int w = 0; w < DECODE_WARPS; ++w) {
+            const float lw = sm_l[w];
+            if (lw <= 0.0f) continue;
+            const float scale_w = __expf(sm_m[w] - global_m);
+            total_l += lw * scale_w;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = lane + i * WARP_A;
+                if (d < hd) acc[i] += sm_o[w * MAX_HD + d] * scale_w;
+            }
+        }
+        const float inv = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+        float* oh = out + static_cast<size_t>(h) * hd;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = lane + i * WARP_A;
+            if (d < hd) oh[d] = acc[i] * inv;
+        }
+    }
+}
+
 __global__ void k_attn_decode_ring(const float* __restrict__ q, const float* __restrict__ kc,
                                    const float* __restrict__ vc, float* __restrict__ out,
                                    int H, int KV, int hd, int cur_len, int ring_start,
                                    int pinned_prefix, int ring_capacity, float scale,
                                    float* __restrict__ scratch, int j0) {
-    extern __shared__ float sm[];
-    const int h = blockIdx.x;
-    const int group = H / KV;
-    const int kvh = h / group;
-    const float* qh = q + size_t(h) * hd;
-    float* s = scratch + size_t(h) * cur_len;
-
-    float local_max = -FLT_MAX;
-    for (int j = threadIdx.x + j0; j < cur_len; j += blockDim.x) {
-        size_t slot = decode_ring_slot(j, pinned_prefix, ring_start, ring_capacity);
-        const float* kh = kc + (slot * size_t(KV) + kvh) * hd;
-        float d = 0.0f;
-#pragma unroll 4
-        for (int c = 0; c < hd; ++c) d += qh[c] * kh[c];
-        d *= scale;
-        s[j] = d;
-        local_max = fmaxf(local_max, d);
-    }
-    int lane = threadIdx.x % WARP_A, wid = threadIdx.x / WARP_A;
-#pragma unroll
-    for (int o = WARP_A / 2; o > 0; o >>= 1)
-        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
-    if (lane == 0) sm[wid] = local_max;
-    __syncthreads();
-    int nw = (blockDim.x + WARP_A - 1) / WARP_A;
-    if (threadIdx.x == 0) {
-        float m = sm[0];
-        for (int i = 1; i < nw; ++i) m = fmaxf(m, sm[i]);
-        sm[32] = m;
-    }
-    __syncthreads();
-    float mx = sm[32];
-
-    float local_sum = 0.0f;
-    for (int j = threadIdx.x + j0; j < cur_len; j += blockDim.x) {
-        float p = __expf(s[j] - mx);
-        s[j] = p;
-        local_sum += p;
-    }
-#pragma unroll
-    for (int o = WARP_A / 2; o > 0; o >>= 1) local_sum += __shfl_xor_sync(0xffffffffu, local_sum, o);
-    if (lane == 0) sm[wid] = local_sum;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float t = 0.0f;
-        for (int i = 0; i < nw; ++i) t += sm[i];
-        sm[33] = t;
-    }
-    __syncthreads();
-    float inv = sm[33] > 0.0f ? 1.0f / sm[33] : 0.0f;
-
-    float* o = out + size_t(h) * hd;
-    for (int c = threadIdx.x; c < hd; c += blockDim.x) {
-        float a = 0.0f;
-        for (int j = j0; j < cur_len; ++j) {
-            size_t slot = decode_ring_slot(j, pinned_prefix, ring_start, ring_capacity);
-            a += s[j] * vc[(slot * size_t(KV) + kvh) * hd + c];
-        }
-        o[c] = a * inv;
-    }
+    (void)scratch;
+    k_attn_decode_ring_impl<false>(q, kc, vc, out, H, KV, hd, cur_len, ring_start,
+                                   pinned_prefix, ring_capacity, scale, j0);
 }
 
 __global__ void k_attn_decode_ring_fp16(const float* __restrict__ q, const u16* __restrict__ kc,
@@ -853,89 +904,15 @@ __global__ void k_attn_decode_ring_fp16(const float* __restrict__ q, const u16* 
                                          int H, int KV, int hd, int cur_len, int ring_start,
                                          int pinned_prefix, int ring_capacity, float scale,
                                          float* __restrict__ scratch, int j0) {
-    extern __shared__ float sm[];
-    const int h = blockIdx.x;
-    const int group = H / KV;
-    const int kvh = h / group;
-    const float* qh = q + size_t(h) * hd;
-    float* s = scratch + size_t(h) * cur_len;
-
-    // Vectorized FP16 K loads with FP32 Q and FP32 accumulation. This avoids
-    // rounding Q to FP16 (which changes attention scores) and does not claim
-    // Tensor Core execution: half2 is used only as a memory-load format.
-    float local_max = -FLT_MAX;
-    for (int j = threadIdx.x + j0; j < cur_len; j += blockDim.x) {
-        size_t slot = decode_ring_slot(j, pinned_prefix, ring_start, ring_capacity);
-        const __half* kh = reinterpret_cast<const __half*>(kc + (slot * size_t(KV) + kvh) * hd);
-        float d = 0.0f;
-        if ((hd & 1) == 0) {
-            const __half2* kh2 = reinterpret_cast<const __half2*>(kh);
-            #pragma unroll 2
-            for (int c = 0; c < hd; c += 2) {
-                const float2 kf = __half22float2(kh2[c >> 1]);
-                d = fmaf(qh[c], kf.x, d);
-                d = fmaf(qh[c + 1], kf.y, d);
-            }
-        } else {
-            #pragma unroll 2
-            for (int c = 0; c < hd; ++c)
-                d = fmaf(qh[c], __half2float(kh[c]), d);
-        }
-        d *= scale;
-        s[j] = d;
-        local_max = fmaxf(local_max, d);
-    }
-    int lane = threadIdx.x % WARP_A, wid = threadIdx.x / WARP_A;
-#pragma unroll
-    for (int o = WARP_A / 2; o > 0; o >>= 1)
-        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
-    if (lane == 0) sm[wid] = local_max;
-    __syncthreads();
-    int nw = (blockDim.x + WARP_A - 1) / WARP_A;
-    if (threadIdx.x == 0) {
-        float m = sm[0];
-        for (int i = 1; i < nw; ++i) m = fmaxf(m, sm[i]);
-        sm[32] = m;
-    }
-    __syncthreads();
-    float mx = sm[32];
-
-    float local_sum = 0.0f;
-    for (int j = threadIdx.x + j0; j < cur_len; j += blockDim.x) {
-        float p = __expf(s[j] - mx);
-        s[j] = p;
-        local_sum += p;
-    }
-#pragma unroll
-    for (int o = WARP_A / 2; o > 0; o >>= 1) local_sum += __shfl_xor_sync(0xffffffffu, local_sum, o);
-    if (lane == 0) sm[wid] = local_sum;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float t = 0.0f;
-        for (int i = 0; i < nw; ++i) t += sm[i];
-        sm[33] = t;
-    }
-    __syncthreads();
-    float inv = sm[33] > 0.0f ? 1.0f / sm[33] : 0.0f;
-
-    float* o = out + size_t(h) * hd;
-    // Optimized FP16 attention output with coalesced memory access
-    for (int c = threadIdx.x; c < hd; c += blockDim.x) {
-        float a = 0.0f;
-        // T4-optimized: vectorized access to VC cache
-        const __half* vc_base = reinterpret_cast<const __half*>(vc);
-        for (int j = j0; j < cur_len; ++j) {
-            size_t slot = decode_ring_slot(j, pinned_prefix, ring_start, ring_capacity);
-            a += s[j] * __half2float(vc_base[(slot * size_t(KV) + kvh) * hd + c]);
-        }
-        o[c] = a * inv;
-    }
+    (void)scratch;
+    k_attn_decode_ring_impl<true>(q, kc, vc, out, H, KV, hd, cur_len, ring_start,
+                                  pinned_prefix, ring_capacity, scale, j0);
 }
 void attention_decode_ring(const float* q, const float* kc, const float* vc,
                            float* out, int H, int KV, int hd, int ring_start,
                            int pinned_prefix, int cur_len, int cache_max,
                            float scale, float* scratch, int window) {
-    GAI_CHECK(H > 0 && KV > 0 && hd > 0, "cuda attention_decode_ring: empty shape");
+    GAI_CHECK(H > 0 && KV > 0 && hd > 0 && hd <= MAX_HD, "cuda attention_decode_ring: invalid shape");
     GAI_CHECK(H % KV == 0, "cuda attention_decode_ring: H must be a multiple of KV");
     GAI_CHECK(cur_len >= 0 && cache_max >= 0 && cur_len <= cache_max,
               "cuda attention_decode_ring: length exceeds cache capacity");
@@ -950,8 +927,6 @@ void attention_decode_ring(const float* q, const float* kc, const float* vc,
     if (H <= 0 || cur_len <= 0) return;
     int j0 = (window > 0 && cur_len > window) ? cur_len - window : 0;
     int block = DECODE_BLOCK;
-    GAI_CHECK((block + WARP_A - 1) / WARP_A + 2 <= (int)DECODE_SHMEM_FLOATS,
-              "cuda attention_decode_ring: block exceeds shared-memory budget");
     size_t sh = sizeof(float) * DECODE_SHMEM_FLOATS;
     k_attn_decode_ring<<<H, block, sh>>>(q, kc, vc, out, H, KV, hd, cur_len, ring_start,
                                          pinned_prefix, ring_capacity, scale, scratch, j0);
@@ -962,7 +937,7 @@ void attention_decode_ring_fp16(const float* q, const u16* kc, const u16* vc,
                                 float* out, int H, int KV, int hd, int ring_start,
                                 int pinned_prefix, int cur_len, int cache_max,
                                 float scale, float* scratch, int window) {
-    GAI_CHECK(H > 0 && KV > 0 && hd > 0, "cuda attention_decode_ring_fp16: empty shape");
+    GAI_CHECK(H > 0 && KV > 0 && hd > 0 && hd <= MAX_HD, "cuda attention_decode_ring_fp16: invalid shape");
     GAI_CHECK(H % KV == 0, "cuda attention_decode_ring_fp16: H must be a multiple of KV");
     GAI_CHECK(cur_len >= 0 && cache_max >= 0 && cur_len <= cache_max,
               "cuda attention_decode_ring_fp16: length exceeds cache capacity");
@@ -977,8 +952,6 @@ void attention_decode_ring_fp16(const float* q, const u16* kc, const u16* vc,
     if (H <= 0 || cur_len <= 0) return;
     int j0 = (window > 0 && cur_len > window) ? cur_len - window : 0;
     int block = DECODE_BLOCK;
-    GAI_CHECK((block + WARP_A - 1) / WARP_A + 2 <= (int)DECODE_SHMEM_FLOATS,
-              "cuda attention_decode_ring_fp16: block exceeds shared-memory budget");
     size_t sh = sizeof(float) * DECODE_SHMEM_FLOATS;
     k_attn_decode_ring_fp16<<<H, block, sh>>>(q, kc, vc, out, H, KV, hd, cur_len, ring_start,
                                               pinned_prefix, ring_capacity, scale, scratch, j0);

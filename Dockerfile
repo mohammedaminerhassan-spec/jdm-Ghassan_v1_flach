@@ -1,5 +1,18 @@
 FROM nvidia/cuda:12.4.1-devel-ubuntu22.04
 
+# ---------------------------------------------------------
+# Base image: CUDA 12.4.1 development environment for Ubuntu 22.04
+# ---------------------------------------------------------
+# This image provides:
+#   - NVIDIA CUDA Toolkit 12.4.1
+#   - GPU drivers and runtime
+#   - Ubuntu 22.04 LTS base
+# ---------------------------------------------------------
+# Target GPU compute capability:
+#   - Default: 7.5 (Turing / T4)
+#   - Override via: docker build --build-arg CUDA_ARCHITECTURES=<arch>
+# ---------------------------------------------------------
+
 # Kaggle's Tesla T4 uses compute capability 7.5. Keep the CI image targeted
 # at the actual training accelerator instead of compiling unused GPU targets.
 ARG CUDA_ARCHITECTURES=75

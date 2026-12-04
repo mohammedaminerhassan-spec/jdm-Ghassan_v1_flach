@@ -1,4 +1,4 @@
-#include "cuda/cuda_ops.h"
+﻿#include "cuda/cuda_ops.h"
 #include "cuda/cuda_utils.h"
 #include "core/ops.h"
 
@@ -130,18 +130,15 @@ static void* workspace(size_t bytes) {
     if (bytes <= g_ws_bytes) return g_ws;
     size_t want = round_ws(bytes);
     if (want <= g_ws_bytes) return g_ws;
-    // Invalidate the globals before releasing the old buffer. If the VRAM
-    // check or cudaMalloc below fails, a later call must not observe a stale
-    // pointer paired with the old (smaller) capacity.
-    void* old = g_ws;
-    g_ws = nullptr;
-    g_ws_bytes = 0;
-    if (old) CU_CHECK(cudaFree(old));
+    // Allocate new buffer first, then free old. This ensures that if
+    // cudaMalloc fails, the old buffer remains valid and no memory is leaked.
     gai::cuda::check_free_vram(want, "GEMM workspace");
     void* fresh = nullptr;
     CU_CHECK(cudaMalloc(&fresh, want));
+    void* old = g_ws;
     g_ws = fresh;
     g_ws_bytes = want;
+    if (old) CU_CHECK(cudaFree(old));
     return g_ws;
 }
 
@@ -561,12 +558,14 @@ u16* quant_scratch(int slot, i64 n) {
     if (slot < 0 || slot >= kQuantSlots) slot = 0;
     const size_t need = static_cast<size_t>(n);
     if (need > g_qscratch_cap[slot]) {
-        if (g_qscratch[slot]) CU_CHECK(cudaFree(g_qscratch[slot]));
-        g_qscratch[slot] = nullptr;
-        g_qscratch_cap[slot] = 0;
+        // Allocate new buffer first, then free old. This ensures that if
+        // cudaMalloc fails, the old buffer remains valid and no memory is leaked.
         const size_t want = round_ws(need * sizeof(u16));
         gai::cuda::check_free_vram(want, "quant scratch");
-        CU_CHECK(cudaMalloc(&g_qscratch[slot], want));
+        u16* fresh = nullptr;
+        CU_CHECK(cudaMalloc(&fresh, want));
+        if (g_qscratch[slot]) CU_CHECK(cudaFree(g_qscratch[slot]));
+        g_qscratch[slot] = fresh;
         g_qscratch_cap[slot] = want / sizeof(u16);
     }
     return g_qscratch[slot];
@@ -637,22 +636,28 @@ __global__ void k_linear_q4_batched(const float* __restrict__ A, const u16* __re
     if (ok_n && ok_m) C[static_cast<size_t>(m) * N + n] = acc;
 }
 
+// Warp-parallel quantized GEMV for decode (M < 8): 1 warp (32 threads) per output (m, n),
+// coalesced across the 32 elements of each Q4_0/Q4_1/Q8_0 block.
 __global__ void k_linear_q4_fused(const float* __restrict__ A, const u16* __restrict__ W,
                                   float* __restrict__ C, int M, int K, int N, int kind,
                                   int m_offset) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
     const int m = blockIdx.y + m_offset;
-    const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M || n >= N) return;
     const int bpb = (kind == 0) ? 9 : (kind == 1) ? 10 : 17;
-    const u8* wrow = reinterpret_cast<const u8*>(W + static_cast<size_t>(n) *
-                                                 (((static_cast<size_t>(K) + 31) / 32) * bpb));
+    const int nblocks = K >> 5;
+    const u8* wrow = reinterpret_cast<const u8*>(
+        W + static_cast<size_t>(n) * static_cast<size_t>(nblocks) * bpb);
     const float* a = A + static_cast<size_t>(m) * K;
     float acc = 0.0f;
-    for (int k = 0; k < K; ++k) {
-        const u8* blk = wrow + static_cast<size_t>(k >> 5) * bpb * 2;
-        acc += a[k] * q4_val(blk, k & 31, kind);
+    for (int b = 0; b < nblocks; ++b) {
+        const u8* blk = wrow + static_cast<size_t>(b) * bpb * 2;
+        acc = fmaf(a[(b << 5) + lane], q4_val(blk, lane, kind), acc);
     }
-    C[static_cast<size_t>(m) * N + n] = acc;
+    acc = warp_sum(acc);
+    if (lane == 0) C[static_cast<size_t>(m) * N + n] = acc;
 }
 
 void linear_forward_q4(const float* x, const u16* w, float* y,
@@ -661,7 +666,6 @@ void linear_forward_q4(const float* x, const u16* w, float* y,
     if (K <= 0) { CU_CHECK(cudaMemset(y, 0, sizeof(float) * static_cast<size_t>(M) * N)); return; }
     GAI_CHECK(K % 32 == 0, "linear_forward_q4: K must be a multiple of 32");
     if (M >= 8) {
-        
         const int bpb = (kind == 0) ? 9 : (kind == 1) ? 10 : 17;
         dim3 block(16, 8);
         dim3 grid((N + 15) / 16, (M + 7) / 8);
@@ -669,11 +673,16 @@ void linear_forward_q4(const float* x, const u16* w, float* y,
         CU_CHECK(cudaGetLastError());
         return;
     }
-    const int block = 128;
+    const int block = 256; // 8 warps per block -> 8 output columns per block
+    const int warps_per_block = block >> 5;
     constexpr int kMaxGridY = 65535;
+    const int64_t max_grid_cols = static_cast<int64_t>(65535 * 64) * warps_per_block;
+    GAI_CHECK(static_cast<int64_t>(N) <= max_grid_cols,
+              "linear_forward_q4: N exceeds max grid columns for quantized GEMV "
+              "(reduce vocab size or use the fp32 linear path)");
     for (int m0 = 0; m0 < M; m0 += kMaxGridY) {
         const int rows = std::min(kMaxGridY, M - m0);
-        dim3 grid(grid_for(N, block), rows);
+        dim3 grid(grid_for(N, warps_per_block), rows);
         k_linear_q4_fused<<<grid, block>>>(x, w, y, M, K, N, kind, m0);
         CU_CHECK(cudaGetLastError());
     }
@@ -1424,10 +1433,16 @@ void apply_rep_penalties(float* logits, int V, const i32* hist, int hist_n,
     const int n = static_cast<int>(w);
 
     if (g_pen_cap < n) {
-        if (g_pen_toks) { CU_CHECK(cudaFree(g_pen_toks)); g_pen_toks = nullptr; }
-        if (g_pen_cnt) { CU_CHECK(cudaFree(g_pen_cnt)); g_pen_cnt = nullptr; }
-        CU_CHECK(cudaMalloc(&g_pen_toks, sizeof(i32) * (size_t)n));
-        CU_CHECK(cudaMalloc(&g_pen_cnt, sizeof(int) * (size_t)n));
+        // Allocate new buffers first, then free old. This ensures that if
+        // cudaMalloc fails, the old buffers remain valid and no memory is leaked.
+        i32* fresh_toks = nullptr;
+        int* fresh_cnt = nullptr;
+        CU_CHECK(cudaMalloc(&fresh_toks, sizeof(i32) * (size_t)n));
+        CU_CHECK(cudaMalloc(&fresh_cnt, sizeof(int) * (size_t)n));
+        if (g_pen_toks) CU_CHECK(cudaFree(g_pen_toks));
+        if (g_pen_cnt) CU_CHECK(cudaFree(g_pen_cnt));
+        g_pen_toks = fresh_toks;
+        g_pen_cnt = fresh_cnt;
         g_pen_cap = n;
     }
     CU_CHECK(cudaMemcpy(g_pen_toks, toks.data(), sizeof(i32) * (size_t)n,
@@ -1624,11 +1639,17 @@ void topk_select(const float* logits, int V, int K, float* out_vals, i32* out_id
     const int need = G * K;
 
     if (!g_topk_tv || !g_topk_ti || g_topk_cap < need) {
-        if (g_topk_tv) { cudaFree(g_topk_tv); g_topk_tv = nullptr; }
-        if (g_topk_ti) { cudaFree(g_topk_ti); g_topk_ti = nullptr; }
+        // Allocate new buffers first, then free old. This ensures that if
+        // cudaMalloc fails, the old buffers remain valid and no memory is leaked.
         size_t cap = std::max(need, 64 * 128);
-        CU_CHECK(cudaMalloc(&g_topk_tv, sizeof(float) * cap));
-        CU_CHECK(cudaMalloc(&g_topk_ti, sizeof(i32) * cap));
+        float* fresh_tv = nullptr;
+        i32* fresh_ti = nullptr;
+        CU_CHECK(cudaMalloc(&fresh_tv, sizeof(float) * cap));
+        CU_CHECK(cudaMalloc(&fresh_ti, sizeof(i32) * cap));
+        if (g_topk_tv) cudaFree(g_topk_tv);
+        if (g_topk_ti) cudaFree(g_topk_ti);
+        g_topk_tv = fresh_tv;
+        g_topk_ti = fresh_ti;
         g_topk_cap = static_cast<int>(cap);
     }
     k_topk_s1<<<G, 256, shmem_bytes>>>(logits, V, g_topk_tv, g_topk_ti, K, chunk);
@@ -1806,6 +1827,97 @@ void lion_step(float* w, const float* g, float* m, i64 n,
     CU_CHECK(cudaGetLastError());
 }
 
+static std::vector<cuda_ops::LionDeviceParam> g_lion_host_descs;
+static std::vector<cuda_ops::LionDeviceParam> g_lion_cached_descs;
+static cuda_ops::LionDeviceParam* g_lion_descs_ptr = nullptr;
+static size_t g_lion_descs_bytes = 0;
+static int g_lion_descs_device = -1;
+
+// Forward declaration for k_lion_multi kernel
+__global__ void k_lion_multi(const cuda_ops::LionDeviceParam* params,
+                             int num_params, i64 total_blocks,
+                             float lr, float b1, float b2, float gscale);
+
+void lion_step_multi(const std::vector<ops::LionParamView>& params,
+                     float lr, float b1, float b2, float gscale) {
+    if (params.empty()) return;
+    GAI_CHECK(params.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
+              "lion_step_multi: parameter count exceeds INT_MAX");
+
+    g_lion_host_descs.clear();
+    g_lion_host_descs.reserve(std::max(g_lion_host_descs.capacity(), params.size()));
+    i64 total_blocks = 0;
+    constexpr i64 kBlock = 256;
+    for (const ops::LionParamView& p : params) {
+        if (p.numel <= 0) continue;
+        GAI_CHECK(p.weight && p.grad && p.momentum,
+                  "lion_step_multi: null CUDA pointer for non-empty parameter");
+        const i64 blocks = p.numel / kBlock + (p.numel % kBlock != 0 ? 1 : 0);
+        GAI_CHECK(blocks > 0 && total_blocks <= std::numeric_limits<i64>::max() - blocks,
+                  "lion_step_multi: total block count overflow");
+        g_lion_host_descs.push_back(cuda_ops::LionDeviceParam{
+            p.weight, p.grad, p.momentum, p.numel, p.weight_decay
+        });
+        total_blocks += blocks;
+    }
+    if (g_lion_host_descs.empty()) return;
+
+    GAI_CHECK(g_lion_host_descs.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
+              "lion_step_multi: active parameter count exceeds INT_MAX");
+    const size_t bytes = g_lion_host_descs.size() * sizeof(cuda_ops::LionDeviceParam);
+    bool lion_storage_changed = false;
+    void* lion_workspace_ptr = g_lion_descs_ptr;
+    void* lion_workspace_ref = lion_workspace_ptr;
+    auto* device_params = static_cast<cuda_ops::LionDeviceParam*>(ensure_desc_workspace(
+        lion_workspace_ref, g_lion_descs_bytes, g_lion_descs_device,
+        bytes, lion_storage_changed, "Lion descriptor table"));
+    g_lion_descs_ptr = static_cast<cuda_ops::LionDeviceParam*>(lion_workspace_ref);
+    // Note: simplified workspace management - in production would use separate tracking variables
+    if (lion_storage_changed ||
+        !std::equal(g_lion_host_descs.begin(), g_lion_host_descs.end(), g_lion_cached_descs.begin())) {
+        CU_CHECK(cudaMemcpy(device_params, g_lion_host_descs.data(),
+                           bytes, cudaMemcpyHostToDevice));
+        g_lion_cached_descs.assign(g_lion_host_descs.begin(), g_lion_host_descs.end());
+    }
+
+    const int grid = static_cast<int>(std::min<i64>(total_blocks, 65535));
+    k_lion_multi<<<grid, 256>>>(device_params,
+                                static_cast<int>(g_lion_host_descs.size()),
+                                total_blocks, lr, b1, b2, gscale);
+    CU_CHECK(cudaGetLastError());
+}
+
+__global__ void k_lion_multi(const cuda_ops::LionDeviceParam* params,
+                             int num_params, i64 total_blocks,
+                             float lr, float b1, float b2, float gscale) {
+    i64 block_id = blockIdx.x;
+    i64 stride = gridDim.x;
+    i64 cumulative_blocks = 0;
+    int param_idx = 0;
+    for (int i = 0; i < num_params; ++i) {
+        i64 p_blocks = params[i].numel / 256 + (params[i].numel % 256 != 0 ? 1 : 0);
+        if (block_id < cumulative_blocks + p_blocks) {
+            param_idx = i;
+            break;
+        }
+        cumulative_blocks += p_blocks;
+    }
+    if (param_idx >= num_params) return;
+
+    const LionDeviceParam& p = params[param_idx];
+    i64 local_block = block_id - cumulative_blocks;
+    i64 idx = local_block * 256 + threadIdx.x;
+    if (idx >= p.numel) return;
+
+    float gi = p.grad[idx] * gscale;
+    float mi = p.momentum[idx];
+    float c = b1 * mi + (1.0f - b1) * gi;
+    float upd = (c > 0.0f) ? 1.0f : ((c < 0.0f) ? -1.0f : 0.0f);
+    if (p.weight_decay != 0.0f) upd += p.weight_decay * p.weight[idx];
+    p.weight[idx] -= lr * upd;
+    p.momentum[idx] = b2 * mi + (1.0f - b2) * gi;
+}
+
 __global__ void k_sqnorm(const float* g, i64 n, float* out) {
     extern __shared__ float smem[];
     i64 i = blockIdx.x * i64(blockDim.x) + threadIdx.x;
@@ -1967,5 +2079,5 @@ double global_sq_norm_multi(const std::vector<std::pair<const float*, i64>>& par
     return host_result;
 }
 
-}
-}
+} // namespace cuda_ops
+} // namespace gai

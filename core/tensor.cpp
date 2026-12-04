@@ -43,13 +43,26 @@ Storage::Storage(void* ptr, size_t nbytes, Device dev, std::shared_ptr<void> own
 }
 
 Storage::~Storage() {
-
-    try {
-        if (owned_ && ptr_) device_free(ptr_, device_);
-    } catch (const std::exception& e) {
-        log_error(std::string("[storage] device_free failed in ~Storage: ") + e.what());
-    } catch (...) {
-        log_error("[storage] device_free failed in ~Storage with unknown exception");
+    if (owned_ && ptr_) {
+        if (device_ == Device::CUDA) {
+#ifdef GAI_CUDA
+            cudaError_t err = cudaFree(ptr_);
+            if (err != cudaSuccess) {
+                // This is a critical error - log it and abort since we can't
+                // throw from a destructor. Common causes: double-free, context
+                // already destroyed, or GPU removed.
+                log_error(std::string("[storage] CRITICAL: cudaFree failed in ~Storage: ") +
+                          cudaGetErrorString(err) + " - aborting");
+                std::abort();
+            }
+#else
+            // CUDA pointer in CPU-only build - this should not happen
+            // but we can't throw from destructor, so just leak
+#endif
+        } else {
+            // CPU memory - use aligned_free_64 via device_free
+            device_free(ptr_, Device::CPU);
+        }
     }
     ptr_ = nullptr;
 }

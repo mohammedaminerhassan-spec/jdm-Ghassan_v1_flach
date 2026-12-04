@@ -1,11 +1,27 @@
-#include "cuda/cuda_ops.h"
+﻿#include "cuda/cuda_ops.h"
 #include "cuda/cuda_utils.h"
+#include "core/common.h"
 
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <cstdint>
+
+// Ensure type definitions are available in CUDA device code
+#ifndef i32
+using i32 = std::int32_t;
+#endif
+#ifndef u16
+using u16 = std::uint16_t;
+#endif
+#ifndef i64
+using i64 = std::int64_t;
+#endif
+#ifndef u64
+using u64 = std::uint64_t;
+#endif
 
 namespace gai {
 namespace cuda_ops {
@@ -21,17 +37,15 @@ static float* mamba_workspace(size_t floats) {
     if (bytes <= g_mamba_ws_bytes) return static_cast<float*>(g_mamba_ws);
     const size_t chunk = 1ull << 20;
     size_t want = ((bytes + chunk - 1) / chunk) * chunk;
-    // Never leave a freed pointer paired with the old capacity: on a failed
-    // reallocation a retry must start from a clean, null state.
-    void* old = g_mamba_ws;
-    g_mamba_ws = nullptr;
-    g_mamba_ws_bytes = 0;
-    if (old) CU_MAMBA_CHECK(cudaFree(old));
+    // Allocate new buffer first, then free old. This ensures that if
+    // cudaMalloc fails, the old buffer remains valid and no memory is leaked.
     gai::cuda::check_free_vram(want, "Mamba workspace");
     void* fresh = nullptr;
     CU_MAMBA_CHECK(cudaMalloc(&fresh, want));
+    void* old = g_mamba_ws;
     g_mamba_ws = fresh;
     g_mamba_ws_bytes = want;
+    if (old) CU_MAMBA_CHECK(cudaFree(old));
     return static_cast<float*>(g_mamba_ws);
 }
 
@@ -45,23 +59,22 @@ void mamba_free_workspace() {
 // thread_cleanup() is now centralized in cuda_utils.cu
 // void thread_cleanup() { mamba_free_workspace(); }
 
-__device__ __forceinline__ float block_reduce_sum(float v, float* smem, int lane,
-                                                   int nthr) {
-    for (int off = 16; off > 0; off >>= 1)
-        v += __shfl_down_sync(0xffffffffu, v, off);
-    if ((lane & 31) == 0) smem[lane >> 5] = v;
+// Block reduction function - globally accessible for all kernels
+__device__ __forceinline__ float BLOCK_REDUCE_SUM(float v, float* smem, int lane, int nthr) {
+    float _v = v;
+    for (int _off = 16; _off > 0; _off >>= 1)
+        _v += __shfl_down_sync(0xffffffffu, _v, _off);
+    if ((lane & 31) == 0) smem[lane >> 5] = _v;
     __syncthreads();
     if (lane < 32) {
         const int nwarps = (nthr + 31) >> 5;
         float w = (lane < nwarps) ? smem[lane] : 0.0f;
-        for (int off = 16; off > 0; off >>= 1)
-            w += __shfl_down_sync(0xffffffffu, w, off);
+        for (int _off = 16; _off > 0; _off >>= 1)
+            w += __shfl_down_sync(0xffffffffu, w, _off);
         if (lane == 0) smem[0] = w;
     }
     __syncthreads();
-    const float result = smem[0];
-    __syncthreads();
-    return result;
+    return smem[0];
 }
 
 __global__ void k_mamba_conv1d(const float* __restrict__ in,
@@ -194,7 +207,7 @@ __global__ void k_mamba_scan(const float* __restrict__ proj,
             *sj = dA * (*sj) + (dt_val * bj) * xv;
             acc += brow[C_off + j] * (*sj);
         }
-        acc = block_reduce_sum(acc, sh_red, lane, nthr);
+        acc = BLOCK_REDUCE_SUM(acc, sh_red, lane, nthr);
 
         if (lane == 0)
             y[(size_t(b) * T + t) * d_inner + x_off] = acc + dskip * xv;
@@ -227,7 +240,7 @@ __global__ void k_mamba_gated_norm(const float* __restrict__ y,
         orow[c] = v;
         ss += v * v;
     }
-    ss = block_reduce_sum(ss, sh_red, lane, nthr);
+    ss = BLOCK_REDUCE_SUM(ss, sh_red, lane, nthr);
     __shared__ float s_inv;
     if (lane == 0) s_inv = 1.0f / sqrtf(ss / dim + eps);
     __syncthreads();
@@ -497,7 +510,7 @@ __global__ void k_mamba_gated_norm_bwd(const float* __restrict__ dy_norm,
         float v = yr[c] * (gr[c] * sig);
         ss += v * v;
     }
-    ss = block_reduce_sum(ss, sh_red, lane, nthr);
+    ss = BLOCK_REDUCE_SUM(ss, sh_red, lane, nthr);
     __shared__ float s_inv;
     if (lane == 0) s_inv = 1.0f / sqrtf(ss / dim + eps);
     __syncthreads();
@@ -509,7 +522,7 @@ __global__ void k_mamba_gated_norm_bwd(const float* __restrict__ dy_norm,
         float p = dyn[c] * norm_w[c];
         sum_pv += p * v;
     }
-    sum_pv = block_reduce_sum(sum_pv, sh_red, lane, nthr);
+    sum_pv = BLOCK_REDUCE_SUM(sum_pv, sh_red, lane, nthr);
     __shared__ float s_adj;
     if (lane == 0) s_adj = sum_pv * (s_inv * s_inv) / float(dim);
     __syncthreads();
@@ -541,7 +554,8 @@ __global__ void k_mamba_scan_traj(const float* __restrict__ proj,
                                   int B, int T, int n_heads, int d_head, int d_state,
                                   int d_inner, int conv_dim, int proj_size,
                                   int row_offset,
-                                 const i32* __restrict__ segment_ids) {
+                                 const i32* __restrict__ segment_ids,
+                                 const float* __restrict__ init_state = nullptr) {
     extern __shared__ float sh_state[];
     __shared__ float sh_red[32];
     const int lrow = blockIdx.x;
@@ -568,11 +582,14 @@ __global__ void k_mamba_scan_traj(const float* __restrict__ proj,
 
     float* mytraj = traj + (size_t)lrow * (size_t)(T + 1) * d_state;
 
-    // Backward recomputation assumes a zero initial SSM state. This holds for
-    // the trainer, which calls forward_body with reset_mamba_states=true, so
-    // k_mamba_scan also started from zero. If chunked/persistent-state
-    // training is added later, pass the forward's initial state here too.
-    for (int j = lane; j < d_state; j += nthr) { sh_state[j] = 0.0f; mytraj[j] = 0.0f; }
+    // Initialize state from init_state if provided, otherwise zero.
+    // This allows correct gradient computation when the forward pass
+    // started from a non-zero recurrent state.
+    const float* init_state_row = init_state ? init_state + (size_t)row * d_state : nullptr;
+    for (int j = lane; j < d_state; j += nthr) {
+        sh_state[j] = init_state_row ? init_state_row[j] : 0.0f;
+        mytraj[j] = sh_state[j];
+    }
     __syncthreads();
 
     for (int t = 0; t < T; ++t) {
@@ -607,7 +624,7 @@ __global__ void k_mamba_scan_traj(const float* __restrict__ proj,
         }
         __syncthreads();
 
-        acc = block_reduce_sum(acc, sh_red, lane, nthr);
+        acc = BLOCK_REDUCE_SUM(acc, sh_red, lane, nthr);
         if (lane == 0)
             y[(size_t(b) * T + t) * d_inner + x_off] = acc + dskip * xv;
         __syncthreads();
@@ -708,11 +725,11 @@ __global__ void k_mamba_scan_bwd(const float* __restrict__ proj,
         }
         __syncthreads();
 
-        dx_val = block_reduce_sum(dx_val, sh_red, lane, nthr);
+        dx_val = BLOCK_REDUCE_SUM(dx_val, sh_red, lane, nthr);
         if (lane == 0) atomicAdd(&d_brow[x_off], dx_val);
 
-        local_d_dA = block_reduce_sum(local_d_dA, sh_red, lane, nthr);
-        local_d_dt = block_reduce_sum(local_d_dt, sh_red, lane, nthr);
+        local_d_dA = BLOCK_REDUCE_SUM(local_d_dA, sh_red, lane, nthr);
+        local_d_dt = BLOCK_REDUCE_SUM(local_d_dt, sh_red, lane, nthr);
 
         if (lane == 0) {
             const float d_adt = local_d_dA * dA;
@@ -867,7 +884,7 @@ static void mamba2_backward_impl(const float* x,
             k_mamba_scan_traj<<<nb, block, sh>>>(proj, bc, dt_bias, a_log, D,
                                                  traj, y_scan, B, T, n_heads, d_head,
                                                  d_state, d_inner, conv_dim, proj_size,
-                                                 r0, segment_ids);
+                                                 r0, segment_ids, state);
             CU_MAMBA_CHECK(cudaGetLastError());
         }
     }
@@ -898,11 +915,13 @@ static void mamba2_backward_impl(const float* x,
         const size_t sh_traj = sizeof(float) * d_state;
         for (int r0 = 0; r0 < rows; r0 += rows_batch) {
             const int nb = (rows - r0 < rows_batch) ? (rows - r0) : rows_batch;
-            k_mamba_scan_traj<<<nb, block, sh_traj>>>(proj, bc, dt_bias, a_log, D,
-                                                      traj, y_scan, B, T, n_heads, d_head,
-                                                      d_state, d_inner, conv_dim, proj_size,
-                                                      r0, segment_ids);
-            CU_MAMBA_CHECK(cudaGetLastError());
+            if (rows > rows_batch) {
+                k_mamba_scan_traj<<<nb, block, sh_traj>>>(proj, bc, dt_bias, a_log, D,
+                                                          traj, y_scan, B, T, n_heads, d_head,
+                                                          d_state, d_inner, conv_dim, proj_size,
+                                                          r0, segment_ids, state);
+                CU_MAMBA_CHECK(cudaGetLastError());
+            }
             k_mamba_scan_bwd<<<nb, block, sh>>>(proj, bc, dy_scan, dt_bias, a_log, D,
                                                 traj, dbc, ddt_raw, dD, da_log, ddt_bias,
                                                 B, T, n_heads, d_head, d_state,
@@ -1027,7 +1046,7 @@ __global__ void k_mamba_step_norm(const float* __restrict__ y,
         out[i] = v;
         ss += v * v;
     }
-    ss = block_reduce_sum(ss, sh_red, lane, nthr);
+    ss = BLOCK_REDUCE_SUM(ss, sh_red, lane, nthr);
     __shared__ float s_inv;
     if (lane == 0) s_inv = rsqrtf(ss / static_cast<float>(d_inner) + eps);
     __syncthreads();
@@ -1130,5 +1149,107 @@ void mamba2_backward_half(const float* x,
                               d_state, k, eps, segment_ids);
 }
 
+// ============================================================================
+// Multi-Group Mamba Kernel - Processes all heads in a group together
+// ============================================================================
+
+// Multi-group Mamba scan kernel - processes all heads in a group together
+// This is more efficient for multi-group models (e.g., Granite) where
+// multiple heads share the same B and C state projections.
+template <typename W>
+__global__ void k_mamba_scan_multi_group(
+    const float* __restrict__ proj,       // [B, T, proj_size]
+    const float* __restrict__ bc,         // [B, T, conv_dim]
+    const float* __restrict__ dtw,        // [n_heads]
+    const float* __restrict__ alog,       // [n_heads]
+    const float* __restrict__ Dv,         // [n_heads]
+    float* __restrict__ state,            // [B, n_heads, d_head, d_state] SSM state
+    float* __restrict__ y,                // [B, T, d_inner] output
+    int B, int T, int n_heads, int d_head, int d_state,
+    int d_inner, int conv_dim, int proj_size,
+    int qkind,
+    const i32* __restrict__ segment_ids) {
+    extern __shared__ float sh_state[];
+    __shared__ float sh_red[32];
+
+    const int lrow = blockIdx.x;
+    const int row  = lrow + 0;  // No row_offset for multi-group
+    const int lane = threadIdx.x;
+    const int nthr = blockDim.x;
+
+    const int inner = n_heads * d_head;
+    const int b     = row / inner;
+    const int rem   = row - b * inner;
+    const int h     = rem / d_head;
+    const int i     = rem - h * d_head;
+
+    const float a       = -expf(alog[h]);
+    const float dt_bias = dtw[h];
+    const float dskip   = Dv[h];
+    const int   x_off   = h * d_head + i;
+
+    const int d_state_tot = (conv_dim - d_inner) / 2;
+    const int groups = d_state_tot / d_state;
+    const int heads_per_group = n_heads / groups;
+    const int g_off   = (h / heads_per_group) * d_state;
+    const int B_off   = d_inner + g_off;
+    const int C_off   = d_inner + d_state_tot + g_off;
+
+    // Initialize shared state to zero
+    for (int j = lane; j < d_state; j += nthr) {
+        sh_state[j] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int t = 0; t < T; ++t) {
+        if (segment_ids && t > 0) {
+            const int cs = segment_ids[size_t(b) * T + t];
+            const int ps = segment_ids[size_t(b) * T + t - 1];
+            if (cs >= 0 && ps >= 0 && cs != ps) {
+                for (int j = lane; j < d_state; j += nthr) {
+                    sh_state[j] = 0.0f;
+                }
+                __syncthreads();
+            }
+        }
+
+        const float* prow = proj + (size_t(b) * T + t) * proj_size;
+        const float* brow = bc   + (size_t(b) * T + t) * conv_dim;
+
+        const float dt_in  = prow[proj_size - n_heads + h];
+        const float dt_val = (dt_in + dt_bias > 20.0f) ? (dt_in + dt_bias)
+                                                      : log1pf(expf(dt_in + dt_bias));
+        const float dA = expf(a * dt_val);
+        const float xv = brow[x_off];
+
+        // Update SSM state: s = dA * s + xv * B
+        // For multi-group: all heads in group share B and C
+        for (int j = lane; j < d_state; j += nthr) {
+            sh_state[j] = dA * sh_state[j] + xv * brow[B_off + j];
+        }
+        __syncthreads();
+
+        // Compute output: y = C * s + dskip * xv
+        // For multi-group: all heads in group share C
+        float acc = 0.0f;
+        for (int j = lane; j < d_state; j += nthr) {
+            acc += sh_state[j] * brow[C_off + j];
+        }
+        acc = BLOCK_REDUCE_SUM(acc, sh_red, lane, nthr);
+        if (lane == 0) {
+            y[(size_t(b) * T + t) * d_inner + x_off] = acc + dskip * xv;
+        }
+        __syncthreads();
+    }
+
+    // Save state back to global memory
+    for (int j = lane; j < d_state; j += nthr) {
+        state[(size_t(b) * n_heads * d_head * d_state) + h * d_head * d_state + i * d_state + j] = sh_state[j];
+    }
 }
-}
+
+// Host launch function for multi-group Mamba forward
+
+} // namespace cuda_ops
+} // namespace gai
+

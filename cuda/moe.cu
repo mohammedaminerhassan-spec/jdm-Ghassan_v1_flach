@@ -162,15 +162,15 @@ static void* moe_workspace(size_t bytes) {
     if (bytes <= g_moe_ws_bytes) return g_moe_ws;
     size_t want = moe_round(bytes);
     if (want <= g_moe_ws_bytes) return g_moe_ws;
-    void* old = g_moe_ws;
-    g_moe_ws = nullptr;
-    g_moe_ws_bytes = 0;
-    if (old) CU_CHECK(cudaFree(old));
+    // Allocate new buffer first, then free old. This ensures that if
+    // cudaMalloc fails, the old buffer remains valid and no memory is leaked.
     gai::cuda::check_free_vram(want, "MoE workspace");
     void* fresh = nullptr;
     CU_CHECK(cudaMalloc(&fresh, want));
+    void* old = g_moe_ws;
     g_moe_ws = fresh;
     g_moe_ws_bytes = want;
+    if (old) CU_CHECK(cudaFree(old));
     return g_moe_ws;
 }
 
@@ -276,7 +276,7 @@ __global__ void k_route(const float* logits, float* probs, i32* idx, float* w,
         }
     }
     if (tid == 0) {
-        constexpr int MAX_ROUTER_TOP_K = 16;
+        constexpr int MAX_ROUTER_TOP_K = 32;
         i32 picked[MAX_ROUTER_TOP_K];
         float picked_w[MAX_ROUTER_TOP_K];
         float sum_w = 0.0f;
@@ -355,7 +355,7 @@ __global__ void k_route_bias(const float* logits, const float* bias,
         }
     }
     if (tid == 0) {
-        constexpr int MAX_ROUTER_TOP_K = 16;
+        constexpr int MAX_ROUTER_TOP_K = 32;
         i32 picked[MAX_ROUTER_TOP_K];
         float picked_w[MAX_ROUTER_TOP_K];
         float sum_w = 0.0f;
@@ -749,8 +749,12 @@ static void moe_build_groups_launch(const i32* d_idx, i64 N, int K, int ne,
     CU_CHECK(cudaMemsetAsync(g_grp_cnt, 0, sizeof(int) * (size_t)ne, gs));
     k_group_hist<<<grid_for(NK, 256), 256, 0, gs>>>(d_idx, g_grp_cnt, NK, ne);
 
+    // k_group_offsets initializes g_grp_cur from g_grp_off.
+    // k_group_fill uses g_grp_cur with atomicAdd. They must NOT race.
+    // Synchronize the stream after k_group_offsets before launching k_group_fill.
     k_group_offsets<<<1, 1, 0, gs>>>(g_grp_cnt, g_grp_off, g_grp_cur, ne);
     CU_CHECK(cudaGetLastError());
+    CU_CHECK(cudaStreamSynchronize(gs));
     k_group_fill<<<grid_for(NK, 256), 256, 0, gs>>>(d_idx, g_grp_grouped, g_grp_cur, NK, ne);
     CU_CHECK(cudaGetLastError());
 
@@ -789,7 +793,7 @@ static void moe_forward_impl(const float* x, const float* router_w,
     if (N <= 0) return;
 
     GAI_CHECK(N <= 2147483647LL, "moe forward: N exceeds INT_MAX (B*T too large)");
-    GAI_CHECK(K >= 1 && K <= 8, "moe forward: top_k out of kernel range [1,8]");
+    GAI_CHECK(K >= 1 && K <= 32, "moe forward: top_k out of kernel range [1,32]");
     GAI_CHECK(ne >= 1 && ne <= 64, "moe forward: num_experts out of kernel range [1,64]");
     const i64 NK = N * K;
 
@@ -830,7 +834,7 @@ static void moe_forward_impl(const float* x, const float* router_w,
         CU_CHECK(cudaMemset(out, 0, sizeof(float) * (size_t)N * d));
     }
 
-    if (qkind < 0 && NK > 0) {
+    if (qkind < 0 && N < 8 && NK > 0) {
         constexpr bool HALF = std::is_same<W, u16>::value;
         dim3 gu((unsigned)NK, (unsigned)((E + 255) / 256));
         k_moe_slot_gate_up<W, HALF><<<gu, 256>>>(x, idx_use, gates, ups,
@@ -897,7 +901,7 @@ static void moe_forward_bias_impl(const float* x, const float* router_w, const f
     }
 
     GAI_CHECK(N <= 2147483647LL, "moe forward bias: N exceeds INT_MAX (B*T too large)");
-    GAI_CHECK(K >= 1 && K <= 8, "moe routing bias: top_k out of kernel range [1,8]");
+    GAI_CHECK(K >= 1 && K <= 32, "moe routing bias: top_k out of kernel range [1,32]");
     GAI_CHECK(ne >= 1 && ne <= 64, "moe routing bias: ne out of kernel range [1,64]");
     const i64 NK = N * K;
 
@@ -939,7 +943,7 @@ static void moe_forward_bias_impl(const float* x, const float* router_w, const f
         CU_CHECK(cudaMemset(out, 0, sizeof(float) * (size_t)N * d));
     }
 
-    if (qkind < 0 && NK > 0) {
+    if (qkind < 0 && N < 8 && NK > 0) {
         constexpr bool HALF = std::is_same<W, u16>::value;
         dim3 gu((unsigned)NK, (unsigned)((E + 255) / 256));
         k_moe_slot_gate_up<W, HALF><<<gu, 256>>>(x, idx_use, gates, ups,
@@ -1054,7 +1058,7 @@ static void moe_backward_impl(const float* x, const float* router_w,
                   i64 N, int d, int E, int ne, int K, int SH) {
     if (N <= 0) return;
     GAI_CHECK(N <= 2147483647LL, "moe backward: N exceeds INT_MAX (B*T too large)");
-    GAI_CHECK(K >= 1 && K <= 8, "moe backward: top_k out of kernel range [1,8]");
+    GAI_CHECK(K >= 1 && K <= 32, "moe backward: top_k out of kernel range [1,32]");
     GAI_CHECK(ne >= 1 && ne <= 64, "moe backward: num_experts out of kernel range [1,64]");
     const i64 NK = N * K;
     const float aux_coef = (aux_frac && aux_scale != 0.0f)
@@ -1167,7 +1171,7 @@ static void moe_backward_impl(const float* x, const float* router_w,
         CU_CHECK(cudaGetLastError());
     }
 
-    GAI_CHECK(K >= 1 && K <= 8, "moe routing backward: top_k out of kernel range [1,8]");
+    GAI_CHECK(K >= 1 && K <= 32, "moe routing backward: top_k out of kernel range [1,32]");
     GAI_CHECK(ne >= 1 && ne <= 64, "moe routing backward: num_experts out of kernel range [1,64]");
     k_router_dl<<<(unsigned)N, 32>>>(x, router_w, probs, dpfull, idx, aux_frac,
                                     aux_coef, g_moe_jitter, g_moe_jitter_seed, DLblk, dx, N, d, ne, K);
